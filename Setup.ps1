@@ -354,13 +354,15 @@ try {
                 $jobs = @(foreach ($job in $submission.jobs) {
                     if (!$job.id) { $job; continue }
                     try { Wait-SetupJob $job }
-                    catch { [pscustomobject]@{id=$job.id; repository=$job.repository; error=$_.Exception.Message} }
+                    catch { [pscustomobject]@{id=$job.id; error=$_.Exception.Message} }
                 })
                 $submission.jobs = $jobs
-                $submission.ready = ($jobs.Count -gt 0 -and
-                    @($submission.repositories | Where-Object error).Count -eq 0 -and
-                    @($submission.skipped | Where-Object blocked).Count -eq 0 -and
+                $ready = ($jobs.Count -gt 0 -and
+                    $submission.failed_to_queue -eq 0 -and
+                    $submission.summary.repository_errors -eq 0 -and
+                    $submission.summary.blocked_discovery -eq 0 -and
                     @($jobs | Where-Object { $_.phase -ne 'succeeded' }).Count -eq 0)
+                $submission | Add-Member -NotePropertyName ready -NotePropertyValue $ready -Force
                 $submission
             }
         } else {

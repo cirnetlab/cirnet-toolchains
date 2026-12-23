@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    protocol::{Action, Operation, Profile},
+    protocol::{Action, MAX_FRAME, Operation, Profile, WorkspacePage, WorkspaceSection},
     provision::{self, Plan},
     registry::{Environment, Registry},
     store::{Root, read_json, write_json},
@@ -37,6 +37,22 @@ enum Phase {
 impl Phase {
     fn active(self) -> bool {
         matches!(self, Self::Queued | Self::Running | Self::Cancelling)
+    }
+}
+
+impl Job {
+    fn report(&self) -> Result<Value> {
+        let mut result = serde_json::to_value(self)?;
+        if let Some(fields) = result.as_object_mut() {
+            fields.remove("workspace_review");
+            if let Some(review) = &self.workspace_review {
+                fields.insert(
+                    "workspace_fingerprint".into(),
+                    json!(review.workspace_fingerprint),
+                );
+            }
+        }
+        Ok(result)
     }
 }
 
@@ -265,13 +281,20 @@ impl Manager {
                 repositories,
                 preview,
                 offline,
-            } => Ok(workspace_report(&self.registry()?, &root, &repositories, preview, offline)?.0),
+                page,
+            } => workspace_page(
+                workspace_report(&self.registry()?, &root, &repositories, preview, offline)?.0,
+                page,
+            ),
             Action::WorkspaceSubmit {
                 root,
                 repositories,
                 preview,
                 offline,
             } => self.submit_workspace(&root, &repositories, &preview, offline),
+            Action::WorkspaceJobs { fingerprint, after } => {
+                self.workspace_jobs(&fingerprint, after)
+            }
             Action::Inventory { repository: None } => {
                 Ok(serde_json::to_value(self.registry()?.inventory())?)
             }
@@ -310,14 +333,20 @@ impl Manager {
             } => self.submit(profile, operation, preview, offline, allow_installer),
             Action::Jobs {} => {
                 let state = self.state.lock().unwrap();
-                Ok(json!(
-                    state.jobs.values().rev().take(50).collect::<Vec<_>>()
+                Ok(Value::Array(
+                    state
+                        .jobs
+                        .values()
+                        .rev()
+                        .take(50)
+                        .map(Job::report)
+                        .collect::<Result<Vec<_>>>()?,
                 ))
             }
             Action::Job { id } => {
                 let state = self.state.lock().unwrap();
                 let job = state.jobs.get(&id).context("Unknown job ID")?;
-                let mut value = serde_json::to_value(job)?;
+                let mut value = job.report()?;
                 if matches!(job.phase, Phase::Succeeded | Phase::Blocked) {
                     value["environment_lock"] = json!(
                         self.root
@@ -347,7 +376,7 @@ impl Manager {
                 match job.phase {
                     Phase::Queued => job.phase = Phase::Cancelled,
                     Phase::Running => job.phase = Phase::Cancelling,
-                    Phase::Cancelling | Phase::Cancelled => return Ok(json!(job)),
+                    Phase::Cancelling | Phase::Cancelled => return job.report(),
                     _ => anyhow::bail!("Job has already completed"),
                 }
                 self.replace(&mut state, &mut job)?;
@@ -356,7 +385,7 @@ impl Manager {
                 {
                     stop.store(true, Ordering::Release);
                 }
-                Ok(json!(job))
+                job.report()
             }
             Action::Recover {
                 id,
@@ -486,8 +515,7 @@ impl Manager {
         offline: bool,
     ) -> Result<Value> {
         let registry = self.registry()?;
-        let (mut report, mut plans) =
-            workspace_report(&registry, root, repositories, true, offline)?;
+        let (report, mut plans) = workspace_report(&registry, root, repositories, true, offline)?;
         ensure!(
             report["fingerprint"] == expected,
             "Workspace preview changed. Review a fresh preview."
@@ -523,6 +551,8 @@ impl Manager {
             )
         });
         let mut jobs = Vec::new();
+        let mut failed_to_queue = 0;
+        let mut enqueue_error = None;
         for (profile, plan) in plans {
             let repository = profile.repository.clone();
             let existing = state.jobs.values().find(|job| {
@@ -535,7 +565,7 @@ impl Manager {
                     && job.preview == plan.fingerprint
             });
             if let Some(job) = existing {
-                jobs.push(json!({"repository": repository, "id": job.id, "phase": job.phase}));
+                jobs.push(json!({"id": job.id, "phase": job.phase}));
                 continue;
             }
             let mut review = WorkspaceReview::from_plan(&registry, &plan);
@@ -553,11 +583,12 @@ impl Manager {
                 }
             }
             match self.enqueue(&mut state, profile, &plan, false, Some(review)) {
-                Ok(job) => {
-                    jobs.push(json!({"repository": repository, "id": job.id, "phase": job.phase}))
-                }
+                Ok(job) => jobs.push(json!({"id": job.id, "phase": job.phase})),
                 Err(error) => {
-                    jobs.push(json!({"repository": repository, "error": format!("{error:#}")}))
+                    failed_to_queue += 1;
+                    enqueue_error.get_or_insert_with(|| {
+                        format!("{error:#}").chars().take(1024).collect::<String>()
+                    });
                 }
             }
         }
@@ -565,8 +596,43 @@ impl Manager {
         if jobs.iter().any(|job| job["id"].is_u64()) {
             self.start_worker();
         }
-        report["jobs"] = json!(jobs);
-        Ok(report)
+        Ok(json!({
+            "fingerprint": expected,
+            "jobs": jobs,
+            "summary": workspace_counts(&report),
+            "failed_to_queue": failed_to_queue,
+            "enqueue_error": enqueue_error,
+        }))
+    }
+
+    fn workspace_jobs(&self, fingerprint: &str, after: u64) -> Result<Value> {
+        ensure!(
+            fingerprint.len() == 64
+                && fingerprint
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+            "Select a workspace preview fingerprint"
+        );
+        let state = self.state.lock().unwrap();
+        let mut matching = state
+            .jobs
+            .range((std::ops::Bound::Excluded(after), std::ops::Bound::Unbounded))
+            .map(|(_, job)| job)
+            .filter(|job| {
+                job.workspace_review
+                    .as_ref()
+                    .is_some_and(|review| review.workspace_fingerprint == fingerprint)
+            });
+        let jobs: Vec<_> = matching
+            .by_ref()
+            .take(128)
+            .map(|job| json!({"id": job.id, "phase": job.phase}))
+            .collect();
+        let next = matching
+            .next()
+            .and_then(|_| jobs.last())
+            .map(|job| &job["id"]);
+        Ok(json!({"fingerprint": fingerprint, "jobs": jobs, "next_after": next}))
     }
 
     fn replace(&self, state: &mut State, job: &mut Job) -> Result<()> {
@@ -729,7 +795,11 @@ pub fn preview_request(request: crate::protocol::Request) -> crate::protocol::Re
                 repositories,
                 preview,
                 offline,
-            } => Ok(workspace_report(&registry, &root, &repositories, preview, offline)?.0),
+                page,
+            } => workspace_page(
+                workspace_report(&registry, &root, &repositories, preview, offline)?.0,
+                page,
+            ),
             Action::Preview {
                 profile,
                 operation,
@@ -849,6 +919,84 @@ fn workspace_report(
     ))
 }
 
+fn workspace_counts(report: &Value) -> Value {
+    let repositories = report["repositories"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let skipped = report["skipped"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let groups = report["tool_groups"]
+        .as_array()
+        .map(Vec::len)
+        .unwrap_or_default();
+    json!({
+        "repositories": repositories.len(),
+        "repository_errors": repositories.iter().filter(|entry| entry.get("error").is_some()).count(),
+        "skipped": skipped.len(),
+        "blocked_discovery": skipped.iter().filter(|entry| entry["blocked"] == true).count(),
+        "tool_groups": groups,
+    })
+}
+
+fn workspace_page(mut report: Value, page: Option<WorkspacePage>) -> Result<Value> {
+    // Leave space for the protocol envelope and the page metadata.
+    const PAGE_BYTES: usize = MAX_FRAME - 4096;
+    let summary = workspace_counts(&report);
+    if page.is_none() && serde_json::to_vec(&report)?.len() <= PAGE_BYTES {
+        return Ok(report);
+    }
+    let page = page.unwrap_or(WorkspacePage {
+        section: WorkspaceSection::Repositories,
+        offset: 0,
+        fingerprint: None,
+    });
+    ensure!(
+        page.offset == 0 || page.fingerprint.is_some(),
+        "Supply the workspace fingerprint when requesting a continuation page"
+    );
+    if let Some(fingerprint) = page.fingerprint {
+        ensure!(
+            report["fingerprint"] == fingerprint,
+            "Workspace preview changed. Review a fresh preview."
+        );
+    }
+    let field = page.section.field();
+    let Value::Array(records) = report[field].take() else {
+        anyhow::bail!("Workspace section is unavailable");
+    };
+    ensure!(
+        page.offset <= records.len(),
+        "Workspace page offset exceeds the section size"
+    );
+    let total = records.len();
+    let mut items = Vec::new();
+    let mut bytes = 0;
+    for record in records.into_iter().skip(page.offset) {
+        let size = serde_json::to_vec(&record)?.len() + 1;
+        ensure!(
+            size <= PAGE_BYTES || !items.is_empty(),
+            "A workspace entry exceeds the IPC limit. Select a narrower workspace or inspect the repository directly."
+        );
+        if bytes + size > PAGE_BYTES {
+            break;
+        }
+        bytes += size;
+        items.push(record);
+    }
+    let end = page.offset + items.len();
+    let mut result = json!({
+        "fingerprint": report["fingerprint"],
+        "ready": report["ready"],
+        "summary": summary,
+        "page": {"section": field, "offset": page.offset, "total": total, "next_offset": (end < total).then_some(end)},
+    });
+    result[field] = Value::Array(items);
+    Ok(result)
+}
+
 fn check_plan(plan: &Plan, expected: &str) -> Result<()> {
     ensure!(
         plan.fingerprint == expected,
@@ -862,4 +1010,51 @@ fn now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+#[cfg(test)]
+mod workspace_tests {
+    use super::*;
+    use crate::protocol::Reply;
+
+    #[test]
+    fn large_preview_pages_fit_the_pipe_and_preserve_details() -> Result<()> {
+        let entries: Vec<_> = (0..80)
+            .map(|id| json!({"repository_id": id, "preview": "é\n".repeat(7000)}))
+            .collect();
+        let report = json!({
+            "fingerprint": "reviewed", "ready": false,
+            "repositories": entries, "skipped": [{"reason": "bad origin"}], "tool_groups": []
+        });
+        assert!(serde_json::to_vec(&report)?.len() > MAX_FRAME);
+        let mut offset = 0;
+        loop {
+            let result = workspace_page(
+                report.clone(),
+                (offset != 0).then(|| WorkspacePage {
+                    section: WorkspaceSection::Repositories,
+                    offset,
+                    fingerprint: Some("reviewed".into()),
+                }),
+            )?;
+            assert_eq!(result["summary"]["skipped"], 1);
+            let items = result["repositories"].as_array().unwrap();
+            assert_eq!(items, &entries[offset..offset + items.len()]);
+            offset += items.len();
+            let next = result["page"]["next_offset"].as_u64();
+            assert!(serde_json::to_vec(&Reply::success(result))?.len() <= MAX_FRAME);
+            match next {
+                Some(next) => assert_eq!(next as usize, offset),
+                None => break,
+            }
+        }
+        assert_eq!(offset, entries.len());
+        let page = WorkspacePage {
+            section: WorkspaceSection::Skipped,
+            offset: 0,
+            fingerprint: Some("old".into()),
+        };
+        assert!(workspace_page(report, Some(page)).is_err());
+        Ok(())
+    }
 }

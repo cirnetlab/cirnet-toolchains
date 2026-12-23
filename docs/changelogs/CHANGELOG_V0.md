@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Page large workspace previews, return bounded submission responses, and find journaled jobs by workspace fingerprint.
+- Let declarative tool entries supersede their legacy defaults and diagnose unsupported pnpm and Yarn lockfiles.
+
 - Review grouped workspace requirements and queue durable repository jobs with a matching workspace fingerprint.
 - Read declarative repository tool constraints, report discovery diagnostics and keep SDK and package selections compatible with each checkout.
 

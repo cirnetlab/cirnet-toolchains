@@ -38,7 +38,9 @@ Add `cirnet-toolchain.json` to declare additional catalog requirements. Schema 1
 {"schema":1,"tools":{"cmake":{"minimum":"3.30"},"node":{"exact":"26.12.1"},"git":{}}}
 ```
 
-Use `cnl tools job`, `logs`, `cancel` and `recover` with the returned job IDs. Installers and licenses that require approval remain pending for a separate reviewed submission. Protocol version 1 also exposes `workspace_submit`. It takes the same root, repositories and offline setting as `workspace` and the reviewed fingerprint in `preview`.
+Use `cnl tools job`, `logs`, `cancel` and `recover` with the returned job IDs. Installers and licenses that require approval remain pending for a separate reviewed submission. Protocol version 1 exposes `workspace_submit` with the same root, repositories and offline setting as `workspace` and the reviewed fingerprint in `preview`. The reply contains counts and job IDs. Query `workspace_jobs` with the fingerprint and optional `after` cursor to find journaled jobs after reconnecting. The `workspace` request accepts a `page` object with `section`, `offset` and `fingerprint`. A large preview returns the first repository page by default. Follow `next_offset` with the same fingerprint and select `repositories`, `skipped` or `tool_groups` for other details.
+
+An explicitly declared tool supersedes that tool's legacy repository default. Native constraints still apply. A checkout using `pnpm-lock.yaml` or `yarn.lock` receives an unsupported-manager diagnostic. Conflicting npm metadata and another manager's lockfile require resolving the conflict before provisioning.
 
 Initialize a compatible client first. Preview uses the saved client and storage without starting the service or writing settings. If Git is missing, run `Setup.ps1 -Repository <directory> -AdditionalTool git` separately or configure an existing Git executable. Add `-Repository` to limit discovery and pass `-Offline` to both commands to use verified cached assets. Configure `-TestingRoot` during initialization to reuse a retained `tools-environment`. Use `-DevelopmentRoot` to select a different development store.
 

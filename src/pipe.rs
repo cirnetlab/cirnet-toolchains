@@ -453,21 +453,40 @@ async fn reply_to(mut pipe: NamedPipeServer, manager: Arc<Manager>) {
     };
     // Keep the pipe alive until the client has consumed the reply or disconnected.
     if matches!(
-        timeout(FRAME_LIMIT, send(&mut pipe, &reply)).await,
+        timeout(FRAME_LIMIT, send_reply(&mut pipe, &reply)).await,
         Ok(Ok(()))
     ) {
         let _ = timeout(FRAME_LIMIT, pipe.read_u8()).await;
     }
 }
 
+async fn send_reply(pipe: &mut (impl AsyncWrite + Unpin), reply: &Reply) -> Result<()> {
+    let data = serde_json::to_vec(reply)?;
+    if data.len() > MAX_FRAME {
+        return send(
+            pipe,
+            &Reply::failure(
+                "response_too_large",
+                "Use a paged workspace request or query an individual job.",
+            ),
+        )
+        .await;
+    }
+    write_frame(pipe, &data).await
+}
+
 async fn send(pipe: &mut (impl AsyncWrite + Unpin), value: &impl serde::Serialize) -> Result<()> {
     let data = serde_json::to_vec(value)?;
+    write_frame(pipe, &data).await
+}
+
+async fn write_frame(pipe: &mut (impl AsyncWrite + Unpin), data: &[u8]) -> Result<()> {
     ensure!(
         !data.is_empty() && data.len() <= MAX_FRAME,
         "Toolchains frame exceeds size limit"
     );
     pipe.write_u32_le(data.len() as u32).await?;
-    pipe.write_all(&data).await?;
+    pipe.write_all(data).await?;
     Ok(())
 }
 

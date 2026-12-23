@@ -133,6 +133,33 @@ struct ManifestConstraint {
     exact: Option<String>,
 }
 
+fn npm_policy(
+    manifest: &serde_json::Value,
+    mut read: impl FnMut(&str) -> Result<Option<String>>,
+) -> Result<(bool, Option<String>)> {
+    let npm_lock = read("package-lock.json")?.is_some();
+    let declared = &manifest["packageManager"];
+    let version = declared
+        .as_str()
+        .and_then(|manager| manager.strip_prefix("npm@"))
+        .map(|version| version.split('+').next().unwrap_or(version).to_owned());
+    ensure!(
+        declared.is_null() || version.is_some(),
+        "Unsupported packageManager in package.json; this Toolchains catalog provides npm"
+    );
+    for (lock, manager) in [("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "Yarn")] {
+        if read(lock)?.is_some() {
+            if npm_lock || version.is_some() {
+                bail!(
+                    "Conflicting package-manager inputs: {lock} and npm metadata. Keep the reviewed lockfile for the selected manager."
+                );
+            }
+            bail!("{lock} requires {manager}, which this Toolchains catalog does not support.");
+        }
+    }
+    Ok((npm_lock, version))
+}
+
 #[cfg(windows)]
 pub(crate) struct WorkspaceDiscovery {
     pub repositories: BTreeMap<PathBuf, String>,
@@ -615,6 +642,7 @@ impl Registry {
             return Ok(Vec::new());
         };
         let manifest: serde_json::Value = serde_json::from_str(&manifest)?;
+        let (npm_lock, _) = npm_policy(&manifest, |name| source.read(name))?;
         let tools = [
             ("eslint", "eslint"),
             ("vitest", "vitest"),
@@ -630,7 +658,7 @@ impl Registry {
         .map(|(id, _)| id.into())
         .collect::<BTreeSet<_>>();
         ensure!(
-            tools.is_empty() || source.read("package-lock.json")?.is_some(),
+            tools.is_empty() || npm_lock,
             "Commit a reviewed npm package-lock.json for the declared test tools"
         );
         Ok(tools.into_iter().collect())
@@ -847,21 +875,9 @@ impl Registry {
                     ..Requirement::default()
                 },
             );
-            let npm = parsed["packageManager"]
-                .as_str()
-                .and_then(|value| value.strip_prefix("npm@"))
-                .map(|value| value.split('+').next().unwrap_or(value).to_owned());
-            ensure!(
-                parsed["packageManager"].is_null() || npm.is_some(),
-                "Unsupported packageManager in package.json; this Toolchains catalog provides npm"
-            );
-            if parsed["scripts"].is_object() || npm.is_some() {
+            let (npm_lock, npm) = npm_policy(&parsed, |name| read(name, &mut inputs))?;
+            if npm_lock || parsed["scripts"].is_object() || npm.is_some() {
                 requirements.entry("npm".into()).or_default().exact = npm;
-            }
-            for name in ["package-lock.json", "pnpm-lock.yaml", "yarn.lock"] {
-                if read(name, &mut inputs)?.is_some() && name == "package-lock.json" {
-                    requirements.entry("npm".into()).or_default();
-                }
             }
         }
         if let Some(manifest) = read("pyproject.toml", &mut inputs)? {
@@ -932,36 +948,71 @@ impl Registry {
             inputs.insert("repository-origin".into(), digest(origin.as_bytes()));
         }
         let id = origin_id.or_else(|| manifest_ids.first().cloned());
+        let explicit = read("cirnet-toolchain.json", &mut inputs)?
+            .map(|data| {
+                serde_json::from_str::<ToolchainManifest>(&data)
+                    .context("Read cirnet-toolchain.json")
+            })
+            .transpose()?;
+        let declared = |tool: &str| {
+            explicit
+                .as_ref()
+                .is_some_and(|manifest| manifest.tools.contains_key(tool))
+        };
+        let mut fallback = |tool: &str, minimum: Option<&str>, exact: Option<&str>| {
+            if !declared(tool) {
+                let requirement = requirements.entry(tool.into()).or_default();
+                if let Some(minimum) = minimum
+                    && requirement.minimum.as_deref().and_then(version_order)
+                        < version_order(minimum)
+                {
+                    requirement.minimum = Some(minimum.into());
+                }
+                if let Some(exact) = exact {
+                    requirement.exact.get_or_insert_with(|| exact.into());
+                }
+            }
+        };
         match id.as_deref() {
             Some("cirnet-cli") => {
-                read("docs/en/index.md", &mut inputs)?;
-                requirements.entry("git".into()).or_default();
-                requirements.entry("node".into()).or_default().minimum = Some("26.0".into());
-                requirements.entry("npm".into()).or_default();
-                requirements.entry("cmake".into()).or_default();
-                requirements.entry("pwsh".into()).or_default().minimum = Some("7.4".into());
+                if ["git", "node", "npm", "cmake", "pwsh"]
+                    .iter()
+                    .any(|tool| !declared(tool))
+                {
+                    read("docs/en/index.md", &mut inputs)?;
+                }
+                fallback("git", None, None);
+                fallback("node", Some("26.0"), None);
+                fallback("npm", None, None);
+                fallback("cmake", None, None);
+                fallback("pwsh", Some("7.4"), None);
             }
             Some("cirnet-remote") => {
-                read("docs/en/operations/native-candidate.md", &mut inputs)?;
-                requirements.entry("git".into()).or_default();
-                requirements.entry("cmake".into()).or_default();
-                requirements.entry("node".into()).or_default().exact = Some("26.12.1".into());
-                requirements.entry("npm".into()).or_default();
-                requirements.entry("pwsh".into()).or_default().minimum = Some("7.4".into());
+                if ["git", "node", "npm", "cmake", "pwsh"]
+                    .iter()
+                    .any(|tool| !declared(tool))
+                {
+                    read("docs/en/operations/native-candidate.md", &mut inputs)?;
+                }
+                fallback("git", None, None);
+                fallback("cmake", None, None);
+                fallback("node", None, Some("26.12.1"));
+                fallback("npm", None, None);
+                fallback("pwsh", Some("7.4"), None);
             }
             Some("cirnet-testing") => {
                 read("en/docs/distribution.md", &mut inputs)?;
                 requirements.entry("git".into()).or_default();
                 requirements.entry("pwsh".into()).or_default().minimum = Some("7.2".into());
             }
-            Some("cirnet-interface") => {
+            Some("cirnet-interface") if !declared("node") => {
                 if let Some(workflow) = read(".github/workflows/native-interface.yml", &mut inputs)?
                     && let Some(version) = workflow
                         .lines()
                         .find_map(|line| line.trim().strip_prefix("node-version:").map(str::trim))
                     && version_tuple(version).is_some()
                 {
-                    requirements.entry("node".into()).or_default().exact = Some(version.into());
+                    fallback("node", None, Some(version));
                 }
             }
             Some("cirnet-embedded-hardware")
@@ -971,10 +1022,8 @@ impl Registry {
             }
             _ => {}
         }
-        let explicit = read("cirnet-toolchain.json", &mut inputs)?;
-        if let Some(manifest) = &explicit {
-            let manifest: ToolchainManifest =
-                serde_json::from_str(manifest).context("Read cirnet-toolchain.json")?;
+        let has_manifest = explicit.is_some();
+        if let Some(manifest) = explicit {
             ensure!(
                 manifest.schema == 1,
                 "Unsupported CIRNET toolchain manifest schema"
@@ -989,7 +1038,7 @@ impl Registry {
             }
         }
         ensure!(
-            !requirements.is_empty() || !additional_tools.is_empty() || explicit.is_some(),
+            !requirements.is_empty() || !additional_tools.is_empty() || has_manifest,
             "No supported build requirements found in {}. Declare additional tools or an empty tools object in cirnet-toolchain.json.",
             repository.display()
         );
@@ -2260,6 +2309,57 @@ mod tests {
             let error = registry.requirements(scratch.path()).unwrap_err();
             assert!(format!("{error:#}").contains(expected));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn lockfiles_identify_unsupported_or_conflicting_package_managers() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let registry = Registry::open(Root::at(scratch.path())?)?;
+        fs::write(
+            scratch.path().join("package.json"),
+            r#"{"scripts":{"test":"never run this"}}"#,
+        )?;
+        for (name, manager) in [("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "Yarn")] {
+            let other = scratch.path().join(name);
+            fs::write(&other, "lock")?;
+            let error = registry.requirements(scratch.path()).unwrap_err();
+            assert!(format!("{error:#}").contains(&format!("{name} requires {manager}")));
+            let npm = scratch.path().join("package-lock.json");
+            fs::write(&npm, "{}")?;
+            assert!(
+                registry
+                    .requirements(scratch.path())
+                    .unwrap_err()
+                    .to_string()
+                    .contains("Conflicting")
+            );
+            fs::remove_file(npm)?;
+            fs::remove_file(other)?;
+        }
+        fs::write(scratch.path().join("package-lock.json"), "{}")?;
+        assert!(registry.requirements(scratch.path())?.0.contains_key("npm"));
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_tools_replace_only_their_legacy_defaults() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let registry = Registry::open(Root::at(scratch.path())?)?;
+        fs::write(
+            scratch.path().join("Cargo.toml"),
+            "[package]\nname='cirnet-remote-native'",
+        )?;
+        assert!(registry.requirements(scratch.path())?.0["node"].accepts("26.12.1"));
+        fs::write(
+            scratch.path().join("cirnet-toolchain.json"),
+            r#"{"schema":1,"tools":{"node":{"exact":"24.0.0"}}}"#,
+        )?;
+        let (requirements, _) = registry.requirements(scratch.path())?;
+        assert!(requirements["node"].accepts("24.0.0"));
+        assert!(!requirements["node"].accepts("26.12.1"));
+        assert_eq!(requirements["pwsh"].minimum.as_deref(), Some("7.4"));
+        assert!(requirements.contains_key("rustc"));
         Ok(())
     }
 }

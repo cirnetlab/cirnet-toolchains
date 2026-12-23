@@ -38,7 +38,9 @@ Thêm `cirnet-toolchain.json` để khai báo yêu cầu bổ sung từ danh m�
 {"schema":1,"tools":{"cmake":{"minimum":"3.30"},"node":{"exact":"26.12.1"},"git":{}}}
 ```
 
-Dùng `cnl tools job`, `logs`, `cancel` và `recover` với mã tác vụ trả về. Bước cài và giấy phép cần phê duyệt vẫn chờ được rà soát và gửi riêng. Giao thức phiên bản 1 có thêm `workspace_submit`, nhận cùng root, danh sách repo và chế độ ngoại tuyến như `workspace`, cùng fingerprint đã duyệt trong trường `preview`.
+Dùng `cnl tools job`, `logs`, `cancel` và `recover` với mã tác vụ trả về. Bước cài và giấy phép cần phê duyệt vẫn chờ được rà soát và gửi riêng. Giao thức phiên bản 1 hỗ trợ `workspace_submit` với cùng root, danh sách repo và chế độ ngoại tuyến như `workspace`, cùng fingerprint đã duyệt trong trường `preview`. Phản hồi chứa số liệu tóm tắt và mã tác vụ. Gọi `workspace_jobs` với fingerprint và con trỏ `after` tùy chọn để tìm các tác vụ đã lưu khi kết nối lại. Yêu cầu `workspace` nhận đối tượng `page` gồm `section`, `offset` và `fingerprint`. Bản xem trước lớn mặc định trả trang repo đầu tiên. Dùng `next_offset` với cùng fingerprint và chọn `repositories`, `skipped` hoặc `tool_groups` để xem chi tiết.
+
+Công cụ khai báo tường minh thay giá trị mặc định cũ của chính công cụ đó. Ràng buộc native vẫn áp dụng. Checkout dùng `pnpm-lock.yaml` hoặc `yarn.lock` nhận chẩn đoán trình quản lý gói chưa được hỗ trợ. Cần giải quyết xung đột giữa metadata npm và lockfile của trình quản lý khác trước khi cấp phát.
 
 Khởi tạo client tương thích trước. Bản xem trước dùng client và kho đã lưu mà không khởi chạy dịch vụ hay ghi cấu hình. Nếu thiếu Git, chạy riêng `Setup.ps1 -Repository <directory> -AdditionalTool git` hoặc cấu hình tệp Git đã cài. Thêm `-Repository` để giới hạn phạm vi và dùng `-Offline` ở cả hai lệnh để dùng tài nguyên cache đã xác minh. Đặt `-TestingRoot` khi khởi tạo để dùng lại `tools-environment` đã giữ. Dùng `-DevelopmentRoot` để chọn kho phát triển khác.
 

@@ -47,6 +47,8 @@ pub enum Action {
         preview: bool,
         #[serde(default)]
         offline: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<WorkspacePage>,
     },
     WorkspaceSubmit {
         root: PathBuf,
@@ -55,6 +57,11 @@ pub enum Action {
         preview: String,
         #[serde(default)]
         offline: bool,
+    },
+    WorkspaceJobs {
+        fingerprint: String,
+        #[serde(default)]
+        after: u64,
     },
     Resolve {
         repository: PathBuf,
@@ -96,6 +103,33 @@ pub enum Action {
         #[serde(default)]
         allow_installer: bool,
     },
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspacePage {
+    pub section: WorkspaceSection,
+    #[serde(default)]
+    pub offset: usize,
+    pub fingerprint: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceSection {
+    Repositories,
+    Skipped,
+    ToolGroups,
+}
+
+impl WorkspaceSection {
+    pub(crate) fn field(&self) -> &'static str {
+        match self {
+            Self::Repositories => "repositories",
+            Self::Skipped => "skipped",
+            Self::ToolGroups => "tool_groups",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
