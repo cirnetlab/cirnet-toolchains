@@ -1,0 +1,416 @@
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::{
+    protocol::{Action, Operation, Profile},
+    provision::{self, Plan},
+    registry::{Environment, Registry},
+    store::{Root, read_json, write_json},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Phase {
+    Queued,
+    Running,
+    Cancelling,
+    Succeeded,
+    Failed,
+    Cancelled,
+    Interrupted,
+}
+
+impl Phase {
+    fn active(self) -> bool {
+        matches!(self, Self::Queued | Self::Running | Self::Cancelling)
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Job {
+    id: u64,
+    profile: Profile,
+    operation: Operation,
+    preview: String,
+    offline: bool,
+    allow_installer: bool,
+    phase: Phase,
+    created_at_ms: u64,
+    updated_at_ms: u64,
+    completed_steps: usize,
+    total_steps: usize,
+    error: Option<String>,
+    environment_fingerprint: Option<String>,
+}
+
+struct State {
+    jobs: BTreeMap<u64, Job>,
+    active: Option<(u64, Arc<AtomicBool>)>,
+    stop: bool,
+}
+
+pub(crate) struct Manager {
+    root: Root,
+    state: Mutex<State>,
+}
+
+impl Manager {
+    pub fn open(root: Root) -> Result<Arc<Self>> {
+        let dir = root.path().join("jobs");
+        fs::create_dir_all(&dir)?;
+        let mut jobs = BTreeMap::new();
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            if entry.path().extension().is_none_or(|ext| ext != "json") {
+                continue;
+            }
+            let Some(mut job) = read_json::<Job>(&entry.path())? else {
+                continue;
+            };
+            ensure!(
+                entry.file_name() == format!("{}.json", job.id).as_str(),
+                "Job ID/file mismatch"
+            );
+            if job.phase.active() {
+                job.phase = Phase::Interrupted;
+                job.error = Some(
+                    "Service stopped before this job completed. Review a fresh preview to recover."
+                        .into(),
+                );
+                job.updated_at_ms = now();
+                write_json(&entry.path(), &job)?;
+            }
+            jobs.insert(job.id, job);
+        }
+        Ok(Arc::new(Self {
+            root,
+            state: Mutex::new(State {
+                jobs,
+                active: None,
+                stop: false,
+            }),
+        }))
+    }
+
+    pub fn idle(&self) -> bool {
+        let state = self.state.lock().unwrap();
+        state.active.is_none() && state.jobs.values().all(|job| !job.phase.active())
+    }
+
+    pub fn stopping(&self) -> bool {
+        self.state.lock().unwrap().stop
+    }
+
+    pub fn dispatch(self: &Arc<Self>, action: Action) -> Result<Value> {
+        match action {
+            Action::Status {} => {
+                let state = self.state.lock().unwrap();
+                Ok(json!({"pid": std::process::id(), "root": self.root.path(),
+                        "config_path": self.root.path().join("config.json"),
+                        "active_jobs": state.jobs.values().filter(|j| j.phase.active()).count(), "stopping": state.stop}))
+            }
+            Action::Stop {} => {
+                let mut state = self.state.lock().unwrap();
+                ensure!(
+                    state.active.is_none() && state.jobs.values().all(|job| !job.phase.active()),
+                    "Jobs are active. Wait for completion or cancel them before stopping."
+                );
+                state.stop = true;
+                Ok(json!({"stopping": true}))
+            }
+            Action::Profiles {} => Ok(json!(Registry::profiles())),
+            Action::Inventory { repository: None } => {
+                Ok(serde_json::to_value(self.registry()?.inventory())?)
+            }
+            Action::Inventory {
+                repository: Some(repository),
+            }
+            | Action::Resolve { repository } => Ok(serde_json::to_value(
+                self.registry()?.resolve(&repository)?,
+            )?),
+            Action::Preview {
+                profile,
+                operation,
+                offline,
+            } => Ok(serde_json::to_value(provision::preview(
+                &self.registry()?,
+                &profile,
+                operation,
+                offline,
+            )?)?),
+            Action::Submit {
+                profile,
+                operation,
+                preview,
+                offline,
+                allow_installer,
+            } => self.submit(profile, operation, preview, offline, allow_installer),
+            Action::Jobs {} => {
+                let state = self.state.lock().unwrap();
+                Ok(json!(
+                    state.jobs.values().rev().take(50).collect::<Vec<_>>()
+                ))
+            }
+            Action::Job { id } => {
+                let state = self.state.lock().unwrap();
+                let job = state.jobs.get(&id).context("Unknown job ID")?;
+                let mut value = serde_json::to_value(job)?;
+                if job.phase == Phase::Succeeded {
+                    value["environment_lock"] = json!(
+                        self.root
+                            .path()
+                            .join("environments")
+                            .join(format!("{id}.json"))
+                    );
+                }
+                Ok(value)
+            }
+            Action::Logs { id } => {
+                ensure!(
+                    self.state.lock().unwrap().jobs.contains_key(&id),
+                    "Unknown job ID"
+                );
+                let mut bytes = Vec::new();
+                if let Ok(file) = File::open(self.log_path(id)) {
+                    file.take(256 * 1024).read_to_end(&mut bytes)?;
+                }
+                Ok(
+                    json!({"id": id, "content": String::from_utf8_lossy(&bytes), "truncated": bytes.len() == 256 * 1024}),
+                )
+            }
+            Action::Cancel { id } => {
+                let mut state = self.state.lock().unwrap();
+                let mut job = state.jobs.get(&id).cloned().context("Unknown job ID")?;
+                match job.phase {
+                    Phase::Queued => job.phase = Phase::Cancelled,
+                    Phase::Running => job.phase = Phase::Cancelling,
+                    Phase::Cancelling | Phase::Cancelled => return Ok(json!(job)),
+                    _ => anyhow::bail!("Job has already completed"),
+                }
+                self.replace(&mut state, &mut job)?;
+                if let Some((active, stop)) = &state.active
+                    && *active == id
+                {
+                    stop.store(true, Ordering::Release);
+                }
+                Ok(json!(job))
+            }
+            Action::Recover {
+                id,
+                preview,
+                allow_installer,
+            } => {
+                let job = self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .jobs
+                    .get(&id)
+                    .cloned()
+                    .context("Unknown job ID")?;
+                ensure!(
+                    matches!(
+                        job.phase,
+                        Phase::Interrupted | Phase::Failed | Phase::Cancelled
+                    ),
+                    "Only interrupted, failed or cancelled jobs can be recovered"
+                );
+                self.submit(
+                    job.profile,
+                    job.operation,
+                    preview,
+                    job.offline,
+                    allow_installer,
+                )
+            }
+        }
+    }
+
+    fn registry(&self) -> Result<Registry> {
+        Registry::open(self.root.clone())
+    }
+
+    fn submit(
+        self: &Arc<Self>,
+        profile: Profile,
+        operation: Operation,
+        preview: String,
+        offline: bool,
+        allow_installer: bool,
+    ) -> Result<Value> {
+        let plan = provision::preview(&self.registry()?, &profile, operation, offline)?;
+        check_plan(&plan, &preview, allow_installer)?;
+        let mut state = self.state.lock().unwrap();
+        ensure!(!state.stop, "Service is stopping");
+        ensure!(
+            state.jobs.values().filter(|job| job.phase.active()).count() < 16,
+            "Job queue is full"
+        );
+        let id = state.jobs.last_key_value().map_or(1, |(id, _)| id + 1);
+        let mut job = Job {
+            id,
+            profile: Profile {
+                repository: plan.environment.repository,
+            },
+            operation,
+            preview,
+            offline,
+            allow_installer,
+            phase: Phase::Queued,
+            created_at_ms: now(),
+            updated_at_ms: now(),
+            completed_steps: 0,
+            total_steps: plan.steps.len(),
+            error: None,
+            environment_fingerprint: None,
+        };
+        self.replace(&mut state, &mut job)?;
+        drop(state);
+        let manager = Arc::clone(self);
+        std::thread::spawn(move || manager.drain());
+        Ok(json!(job))
+    }
+
+    fn replace(&self, state: &mut State, job: &mut Job) -> Result<()> {
+        job.updated_at_ms = now();
+        write_json(
+            &self
+                .root
+                .path()
+                .join("jobs")
+                .join(format!("{}.json", job.id)),
+            job,
+        )?;
+        state.jobs.insert(job.id, job.clone());
+        Ok(())
+    }
+
+    fn log_path(&self, id: u64) -> PathBuf {
+        self.root.path().join("jobs").join(format!("{id}.log"))
+    }
+
+    fn drain(&self) {
+        loop {
+            let (mut job, stop) = {
+                let mut state = self.state.lock().unwrap();
+                if state.active.is_some() {
+                    return;
+                }
+                let Some(mut job) = state
+                    .jobs
+                    .values()
+                    .find(|job| job.phase == Phase::Queued)
+                    .cloned()
+                else {
+                    return;
+                };
+                job.phase = Phase::Running;
+                if let Err(error) = self.replace(&mut state, &mut job) {
+                    eprintln!("Cannot start job {}: {error:#}", job.id);
+                    return;
+                }
+                let stop = Arc::new(AtomicBool::new(false));
+                state.active = Some((job.id, Arc::clone(&stop)));
+                (job, stop)
+            };
+            let result = self.run(&job, &stop);
+            let mut state = self.state.lock().unwrap();
+            job = state.jobs[&job.id].clone();
+            match result {
+                Ok(environment) => {
+                    job.phase = Phase::Succeeded;
+                    job.environment_fingerprint = Some(environment.fingerprint);
+                    job.error = None;
+                }
+                Err(error) => {
+                    job.phase = if stop.load(Ordering::Acquire) {
+                        Phase::Cancelled
+                    } else {
+                        Phase::Failed
+                    };
+                    job.error = Some(format!("{error:#}"));
+                    if let Ok(mut log) = OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(self.log_path(job.id))
+                    {
+                        let _ = writeln!(log, "{error:#}");
+                    }
+                }
+            }
+            if let Err(error) = self.replace(&mut state, &mut job) {
+                eprintln!("Cannot record job {}: {error:#}", job.id);
+                state.stop = true;
+            }
+            state.active = None;
+            if state.stop {
+                return;
+            }
+        }
+    }
+
+    fn run(&self, job: &Job, stop: &AtomicBool) -> Result<Environment> {
+        let registry = self.registry()?;
+        let plan = provision::preview(&registry, &job.profile, job.operation, job.offline)?;
+        check_plan(&plan, &job.preview, job.allow_installer)?;
+        let mut log = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(self.log_path(job.id))?;
+        let environment = provision::execute(
+            &self.root,
+            &registry,
+            &plan,
+            stop,
+            &mut log,
+            |completed, total| {
+                let mut state = self.state.lock().unwrap();
+                let mut latest = state.jobs[&job.id].clone();
+                latest.completed_steps = completed;
+                latest.total_steps = total;
+                self.replace(&mut state, &mut latest)
+            },
+        )?;
+        write_json(
+            &self
+                .root
+                .path()
+                .join("environments")
+                .join(format!("{}.json", job.id)),
+            &environment,
+        )?;
+        Ok(environment)
+    }
+}
+
+fn check_plan(plan: &Plan, expected: &str, allow_installer: bool) -> Result<()> {
+    ensure!(
+        plan.fingerprint == expected,
+        "Preview changed. Review a fresh preview before submitting."
+    );
+    ensure!(
+        allow_installer || plan.steps.iter().all(|step| !step.requires_approval),
+        "Selected providers require explicit installer or source-build approval"
+    );
+    Ok(())
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}

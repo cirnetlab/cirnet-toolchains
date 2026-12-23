@@ -1,0 +1,15 @@
+# CIRNET Toolchains version 0 changelog
+
+[Changelog index](README.md)
+
+## Unreleased
+
+## v0.1.0 — Development
+
+Development version for the initial Windows x64 implementation.
+
+### Added
+
+- Add Windows x64 Toolchains bootstrap, registry, environment locks, package receipts and a local per-user background service.
+- Add reviewed provisioning previews, isolated portable installs, verified cache, persistent job progress, cancellation and recovery.
+- Publish the version 1 JSON client contract for CIRNET CLI and CIRNET Testing.

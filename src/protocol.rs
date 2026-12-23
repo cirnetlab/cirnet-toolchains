@@ -1,0 +1,125 @@
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+pub const VERSION: u32 = 1;
+pub const MAX_FRAME: usize = 1024 * 1024;
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    pub version: u32,
+    #[serde(rename = "request")]
+    pub action: Action,
+}
+
+impl Request {
+    pub fn new(action: Action) -> Self {
+        Self {
+            version: VERSION,
+            action,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Action {
+    Status {},
+    Stop {},
+    Profiles {},
+    Inventory {
+        repository: Option<PathBuf>,
+    },
+    Resolve {
+        repository: PathBuf,
+    },
+    Preview {
+        profile: Profile,
+        operation: Operation,
+        #[serde(default)]
+        offline: bool,
+    },
+    Submit {
+        profile: Profile,
+        operation: Operation,
+        preview: String,
+        #[serde(default)]
+        offline: bool,
+        #[serde(default)]
+        allow_installer: bool,
+    },
+    Jobs {},
+    Job {
+        id: u64,
+    },
+    Logs {
+        id: u64,
+    },
+    Cancel {
+        id: u64,
+    },
+    Recover {
+        id: u64,
+        preview: String,
+        #[serde(default)]
+        allow_installer: bool,
+    },
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Profile {
+    pub repository: PathBuf,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Operation {
+    Setup,
+    Install,
+    Update,
+    Repair,
+    Verify,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Reply {
+    pub version: u32,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<Failure>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Failure {
+    pub code: String,
+    pub message: String,
+}
+
+impl Reply {
+    pub fn success(result: Value) -> Self {
+        Self {
+            version: VERSION,
+            ok: true,
+            result: Some(result),
+            error: None,
+        }
+    }
+
+    pub fn failure(code: &str, message: impl Into<String>) -> Self {
+        Self {
+            version: VERSION,
+            ok: false,
+            result: None,
+            error: Some(Failure {
+                code: code.into(),
+                message: message.into(),
+            }),
+        }
+    }
+}

@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "tools": {
+    "cargo": { "executable": "cargo", "probe": ["--version"], "depends": ["rustc"] },
+    "rustc": { "executable": "rustc", "probe": ["--version"] },
+    "node": { "executable": "node", "probe": ["--version"] },
+    "go": { "executable": "go", "probe": ["version"] },
+    "cmake": { "executable": "cmake", "probe": ["--version"] },
+    "git": { "executable": "git", "probe": ["--version"], "legacy": "common/git" },
+    "pwsh": { "executable": "pwsh", "probe": ["-NoProfile", "-Command", "$PSVersionTable.PSVersion.ToString()"], "legacy": "common/PowerShell" },
+    "python": { "executable": "python", "probe": ["--version"] },
+    "clang": { "executable": "clang", "probe": ["--version"], "legacy": "cpp/llvm" },
+    "cargo-clippy": { "executable": "cargo-clippy", "probe": ["--version"], "depends": ["cargo"], "legacy": "rust/rust-clippy" },
+    "cargo-llvm-cov": { "executable": "cargo-llvm-cov", "probe": ["--version"], "depends": ["cargo"], "legacy": "rust/cargo-llvm-cov" },
+    "cargo-audit": { "executable": "cargo-audit", "probe": ["--version"], "legacy": "rust/rustsec" }
+  }
+}
