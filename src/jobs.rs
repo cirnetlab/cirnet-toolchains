@@ -100,8 +100,9 @@ impl Manager {
             jobs.insert(job.id, job);
         }
         let executable = std::env::current_exe()?;
-        let identity = json!({"version": env!("CARGO_PKG_VERSION"), "protocol": crate::protocol::VERSION,
-            "sha256": crate::store::file_digest(&executable)?, "executable": executable});
+        let mut identity = crate::client_identity();
+        identity["sha256"] = crate::store::file_digest(&executable)?.into();
+        identity["executable"] = json!(executable);
         Ok(Arc::new(Self {
             root,
             identity,
@@ -187,40 +188,7 @@ impl Manager {
                 repositories,
                 preview,
                 offline,
-            } => {
-                let registry = self.registry()?;
-                let entries: Vec<_> = registry
-                    .workspace(&root, &repositories)?
-                    .into_iter()
-                    .map(|(repository, id)| {
-                        let mut entry = json!({"repository": repository, "repository_id": id});
-                        let tools = match Registry::workspace_tools(&repository) {
-                            Ok(tools) => tools,
-                            Err(error) => {
-                                entry["error"] = format!("{error:#}").into();
-                                return entry;
-                            }
-                        };
-                        entry["additional_tools"] = json!(tools);
-                        if preview {
-                            let profile = Profile {
-                                repository,
-                                revision: None,
-                                verification: false,
-                                additional_tools: tools,
-                            };
-                            match provision::preview(&registry, &profile, Operation::Setup, offline)
-                            {
-                                Ok(plan) => entry["preview"] = json!(plan),
-                                Err(error) => entry["error"] = format!("{error:#}").into(),
-                            }
-                        }
-                        entry
-                    })
-                    .collect();
-                let fingerprint = crate::store::digest(&serde_json::to_vec(&entries)?);
-                Ok(json!({"repositories": entries, "fingerprint": fingerprint}))
-            }
+            } => workspace_report(&self.registry()?, &root, &repositories, preview, offline),
             Action::Inventory { repository: None } => {
                 Ok(serde_json::to_value(self.registry()?.inventory())?)
             }
@@ -534,6 +502,84 @@ impl Manager {
             },
         )
     }
+}
+
+pub fn preview_request(request: crate::protocol::Request) -> crate::protocol::Reply {
+    use crate::protocol::{Reply, VERSION};
+    if request.version != VERSION {
+        return Reply::failure(
+            "unsupported_version",
+            format!("Use protocol version {VERSION}"),
+        );
+    }
+    let result = (|| {
+        ensure!(
+            !crate::pipe::current_token_is_elevated()?,
+            "Run Toolchains previews with a standard user token"
+        );
+        let registry = Registry::open(Root::existing()?)?;
+        match request.action {
+            Action::Workspace {
+                root,
+                repositories,
+                preview,
+                offline,
+            } => workspace_report(&registry, &root, &repositories, preview, offline),
+            Action::Preview {
+                profile,
+                operation,
+                offline,
+            } => Ok(serde_json::to_value(provision::preview(
+                &registry, &profile, operation, offline,
+            )?)?),
+            _ => anyhow::bail!(
+                "Only workspace discovery and provisioning previews are supported locally"
+            ),
+        }
+    })();
+    match result {
+        Ok(value) => Reply::success(value),
+        Err(error) => Reply::failure("preview_failed", format!("{error:#}")),
+    }
+}
+
+fn workspace_report(
+    registry: &Registry,
+    root: &std::path::Path,
+    repositories: &[PathBuf],
+    preview: bool,
+    offline: bool,
+) -> Result<Value> {
+    let entries: Vec<_> = registry
+        .workspace(root, repositories)?
+        .into_iter()
+        .map(|(repository, id)| {
+            let mut entry = json!({"repository": repository, "repository_id": id});
+            let tools = match Registry::workspace_tools(&repository) {
+                Ok(tools) => tools,
+                Err(error) => {
+                    entry["error"] = format!("{error:#}").into();
+                    return entry;
+                }
+            };
+            entry["additional_tools"] = json!(tools);
+            if preview {
+                let profile = Profile {
+                    repository,
+                    revision: None,
+                    verification: false,
+                    additional_tools: tools,
+                };
+                match provision::preview(registry, &profile, Operation::Setup, offline) {
+                    Ok(plan) => entry["preview"] = json!(plan),
+                    Err(error) => entry["error"] = format!("{error:#}").into(),
+                }
+            }
+            entry
+        })
+        .collect();
+    let fingerprint = crate::store::digest(&serde_json::to_vec(&entries)?);
+    Ok(json!({"repositories": entries, "fingerprint": fingerprint}))
 }
 
 fn check_plan(plan: &Plan, expected: &str) -> Result<()> {

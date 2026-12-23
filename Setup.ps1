@@ -9,6 +9,7 @@ param(
     [switch]$Workspace,
     [string]$WorkspaceRoot = (Split-Path -Parent $PSScriptRoot),
     [switch]$PreviewOnly,
+    [ValidatePattern('^[a-f0-9]{40}$')][string]$SourceRevision,
     [switch]$AddToUserPath,
     [string[]]$Repository,
     [string[]]$AdditionalTool,
@@ -36,7 +37,14 @@ foreach ($path in @($Root, $ExistingRoot, $ManagedRoot, $DevelopmentRoot, $Testi
     if ($path -and $path -notmatch '^[A-Za-z]:[\\/]') { throw 'Use absolute local drive paths.' }
 }
 $Root = [IO.Path]::GetFullPath($Root)
-if (!$ExistingRoot) {
+$initialized = [IO.File]::Exists((Join-Path $Root 'client.json'))
+if ($PreviewOnly -and ($Prebuilt -or $BuildFromSource -or $StartService -or $ExistingRoot -or $ManagedRoot -or $DevelopmentRoot -or $TestingRoot -or $Rustup)) {
+    throw 'Preview uses existing client and storage settings. Run Setup.ps1 separately to initialize or change them.'
+}
+if (!$initialized -and ($PreviewOnly -or (($Workspace -or $Repository) -and !$Prebuilt -and !$BuildFromSource))) {
+    throw 'Initialize Toolchains explicitly with Setup.ps1 before selecting a workspace or repository.'
+}
+if (!$ExistingRoot -and !$PreviewOnly) {
     $ExistingRoot = $env:CIRNET_TOOLCHAINS_EXISTING_ROOT
     for ($directory = Split-Path -Parent $PSScriptRoot; !$ExistingRoot -and $directory; $directory = Split-Path -Parent $directory) {
         $adjacent = Join-Path $directory 'tools-environment'
@@ -45,8 +53,11 @@ if (!$ExistingRoot) {
     }
     if ($ExistingRoot -and $ExistingRoot -notmatch '^[A-Za-z]:[\\/]') { throw 'Use an absolute local existing tool directory.' }
 }
-$null = [IO.Directory]::CreateDirectory($Root)
-$lock = [IO.File]::Open((Join-Path $Root 'bootstrap.lock'), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+$lock = $null
+if (!$PreviewOnly) {
+    $null = [IO.Directory]::CreateDirectory($Root)
+    $lock = [IO.File]::Open((Join-Path $Root 'bootstrap.lock'), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+}
 $msvcEnvironment = @{}
 $oldRustup = $env:RUSTUP_HOME
 $oldCargo = $env:CARGO_HOME
@@ -58,6 +69,7 @@ $oldPath = $env:PATH
 $oldRustupAuto = $env:RUSTUP_AUTO_INSTALL
 $oldDist = $env:RUSTUP_DIST_SERVER
 $oldUpdate = $env:RUSTUP_UPDATE_ROOT
+$oldBuildRevision = $env:CIRNET_TOOLCHAINS_BUILD_REVISION
 $env:RUSTUP_AUTO_INSTALL = '0'
 
 function Assert-Hash([string]$File, [string]$Expected) {
@@ -78,8 +90,8 @@ function Resolve-VerifiedArtifact([string]$Source, [string]$Expected, [switch]$A
     $null = [IO.Directory]::CreateDirectory($folder)
     $destination = Join-Path $folder $Expected.ToLowerInvariant()
     if ([IO.File]::Exists($destination)) {
-        Assert-Hash $destination $Expected
-        return $destination
+        if ((Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash -ieq $Expected) { return $destination }
+        if (!$AllowDownload) { throw 'The cached bootstrap artifact failed SHA-256 verification.' }
     }
     if (!$AllowDownload) { throw 'The verified bootstrap download is not cached. Supply a local artifact or allow network access.' }
     $temporary = Join-Path $folder ([guid]::NewGuid().ToString('N') + '.tmp')
@@ -88,7 +100,9 @@ function Resolve-VerifiedArtifact([string]$Source, [string]$Expected, [switch]$A
         & $curl -q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --max-filesize 134217728 --max-time 180 -o $temporary --url $uri.AbsoluteUri
         if ($LASTEXITCODE -ne 0) { throw 'Bootstrap download failed.' }
         Assert-Hash $temporary $Expected
-        [IO.File]::Move($temporary, $destination)
+        if ([IO.File]::Exists($destination)) {
+            [IO.File]::Replace($temporary, $destination, "$destination.invalid-$([guid]::NewGuid().ToString('N'))")
+        } else { [IO.File]::Move($temporary, $destination) }
         return $destination
     } finally {
         if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary }
@@ -129,10 +143,54 @@ function Install-PinnedRust([string]$Channel, [string[]]$Components) {
     Join-Path $env:RUSTUP_HOME "toolchains/$target/bin/cargo.exe"
 }
 
-function Invoke-ToolchainsRequest([hashtable]$Request) {
+function Get-SourceIdentity {
+    $names = [Collections.Generic.List[string]]::new()
+    $names.AddRange([string[]]@('Cargo.toml','Cargo.lock','build.rs','rust-toolchain.toml'))
+    foreach ($dir in 'src','registry') {
+        foreach ($file in Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot $dir) -File -Recurse) {
+            $names.Add($file.FullName.Substring($PSScriptRoot.Length + 1).Replace('\','/'))
+        }
+    }
+    $names.Sort([StringComparer]::Ordinal)
+    $utf8 = [Text.UTF8Encoding]::new($false, $true)
+    $stream = [IO.MemoryStream]::new()
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try {
+        foreach ($name in $names) {
+            $text = $utf8.GetString([IO.File]::ReadAllBytes((Join-Path $PSScriptRoot $name))).Replace("`r`n","`n")
+            $bytes = $utf8.GetBytes($text)
+            $header = $utf8.GetBytes("$name`n$($bytes.Length)`n")
+            $stream.Write($header,0,$header.Length)
+            $stream.Write($bytes,0,$bytes.Length)
+        }
+        $stream.Position = 0
+        [BitConverter]::ToString($hash.ComputeHash($stream)).Replace('-','').ToLowerInvariant()
+    } finally { $stream.Dispose(); $hash.Dispose() }
+}
+
+function Get-ClientIdentity([string]$Client, [string]$Digest) {
+    Assert-Hash $Client $Digest
+    $previousPreference = $ErrorActionPreference
+    try {
+        $ErrorActionPreference = 'Continue'
+        $output = & $Client --identity 2>$null
+        $exitCode = $LASTEXITCODE
+    } finally { $ErrorActionPreference = $previousPreference }
+    if ($exitCode -ne 0 -or !$output) { throw 'Client lacks the bootstrap identity contract. Initialize again with a current reviewed prebuilt or -BuildFromSource.' }
+    $identity = $output | ConvertFrom-Json
+    if ($identity.version -cne $version -or $identity.source_sha256 -cne $sourceIdentity -or $identity.protocol -ne 1 -or
+        'workspace_preview' -cnotin $identity.capabilities -or 'tiered_storage' -cnotin $identity.capabilities -or
+        'generation_repair' -cnotin $identity.capabilities -or ($SourceRevision -and $identity.revision -cne $SourceRevision)) {
+        throw 'Toolchains client does not match the selected source or protocol. Initialize again with a current reviewed prebuilt or -BuildFromSource.'
+    }
+    $identity
+}
+
+function Invoke-ToolchainsRequest([hashtable]$Request, [switch]$ReadOnly) {
     $json = @{version=1; request=$Request} | ConvertTo-Json -Depth 10 -Compress
     $utf8 = [Text.UTF8Encoding]::new($false)
-    $info = [Diagnostics.ProcessStartInfo]::new($exe, 'request --start')
+    $arguments = if ($ReadOnly) { 'request --local-preview' } else { 'request --start' }
+    $info = [Diagnostics.ProcessStartInfo]::new($exe, $arguments)
     $info.UseShellExecute = $false
     $info.CreateNoWindow = $true
     $info.RedirectStandardInput = $true
@@ -190,6 +248,8 @@ try {
     $version = [regex]::Match((Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'Cargo.toml')),
         '(?m)^version = "([^"]+)"\r?$').Groups[1].Value
     if (!$version) { throw 'The Toolchains client version is missing.' }
+    $sourceIdentity = Get-SourceIdentity
+    if ($PreviewOnly -and !$Workspace -and !$Repository) { throw 'Select -Workspace or -Repository for preview.' }
     $clientRecord = Join-Path $Root 'client.json'
     $selected = if ([IO.File]::Exists($clientRecord)) { Get-Content -Raw -LiteralPath $clientRecord | ConvertFrom-Json }
     if ($PSCmdlet.ParameterSetName -eq 'Prebuilt') {
@@ -199,12 +259,12 @@ try {
         $sourceKind = 'prebuilt'
     } elseif (!$BuildFromSource -and $selected -and $selected.schema -eq 1 -and $selected.kind -in @('prebuilt','source') -and
         $selected.version -match '^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.+-]+)?$' -and $selected.sha256 -cmatch '^[a-f0-9]{64}$') {
-        $version = $selected.version
         $sha256 = $selected.sha256
         $source = Join-Path $Root "clients/$sha256/cirnet-toolchains.exe"
         Assert-Hash $source $sha256
         $sourceKind = $selected.kind
     } else {
+        if ($PreviewOnly) { throw 'Initialize a compatible Toolchains client with Setup.ps1 before previewing.' }
         $sourceKind = 'source'
         $rustHome = Join-Path $Root 'bootstrap/rustup'
         $cargoHome = Join-Path $Root 'bootstrap/cargo'
@@ -251,6 +311,17 @@ try {
             $env:PATH = ([IO.Path]::GetDirectoryName($cargoPath)) + [IO.Path]::PathSeparator + $env:PATH
             $argsForCargo = @('build', '--locked', '--release', '--bin', 'cirnet-toolchains')
             if ($Offline) { $argsForCargo += '--offline' }
+            if ($SourceRevision) {
+                $git = Get-Command git.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+                if (!$git -or (& $git.Source -C $PSScriptRoot rev-parse --verify HEAD) -cne $SourceRevision -or $LASTEXITCODE -ne 0) {
+                    throw 'The source checkout does not match -SourceRevision. Use Git to verify the selected checkout first.'
+                }
+                $changes = & $git.Source -C $PSScriptRoot status --porcelain --untracked-files=normal
+                if ($LASTEXITCODE -ne 0 -or $changes) {
+                    throw 'Building a revision-pinned Toolchains client requires a clean checkout.'
+                }
+            }
+            $env:CIRNET_TOOLCHAINS_BUILD_REVISION = if ($SourceRevision) { $SourceRevision } else { $null }
             & $cargoPath @argsForCargo
             if ($LASTEXITCODE -ne 0) { throw "Toolchains build failed with exit code $LASTEXITCODE." }
             $source = Join-Path $env:CARGO_TARGET_DIR 'release/cirnet-toolchains.exe'
@@ -258,24 +329,45 @@ try {
         } finally { Pop-Location }
     }
 
+    $identity = Get-ClientIdentity $source $sha256
+    if ($PreviewOnly) {
+        $exe = $source
+        $env:CIRNET_TOOLCHAINS_ROOT = $Root
+        if ($Workspace) {
+            $scope = (Resolve-Path -LiteralPath $WorkspaceRoot).ProviderPath
+            Invoke-ToolchainsRequest @{action='workspace';root=$scope;repositories=@($Repository | Where-Object { $_ });preview=$true;offline=[bool]$Offline} -ReadOnly
+        } else {
+            foreach ($checkout in $Repository) {
+                $profile = @{repository=(Resolve-Path -LiteralPath $checkout).ProviderPath}
+                if ($AdditionalTool) { $profile.additional_tools = $AdditionalTool }
+                Invoke-ToolchainsRequest @{action='preview';profile=$profile;operation='setup';offline=[bool]$Offline} -ReadOnly
+            }
+        }
+        return
+    }
     $install = Join-Path $Root "clients/$sha256"
     $null = [IO.Directory]::CreateDirectory($install)
     $exe = Join-Path $install 'cirnet-toolchains.exe'
-    if (!(Test-Path -LiteralPath $exe)) {
+    if (![IO.File]::Exists($exe) -or (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash -ine $sha256) {
         $temporary = Join-Path $install ([guid]::NewGuid().ToString('N') + '.tmp')
         try {
             Copy-Item -LiteralPath $source -Destination $temporary
             Assert-Hash $temporary $sha256
-            [IO.File]::Move($temporary, $exe)
+            if ([IO.File]::Exists($exe)) {
+                [IO.File]::Replace($temporary, $exe, "$exe.invalid-$([guid]::NewGuid().ToString('N'))")
+            } else { [IO.File]::Move($temporary, $exe) }
         } finally {
             if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary }
         }
     }
     Assert-Hash $exe $sha256
-    $reported = & $exe --version
-    if ($LASTEXITCODE -ne 0 -or $reported -cne "cirnet-toolchains $version") { throw 'The reviewed Toolchains executable reports a different version.' }
-    if (!$selected -or $selected.sha256 -ne $sha256 -or $selected.kind -ne $sourceKind -or $selected.version -ne $version) {
-        Update-ToolchainsJson $clientRecord @{schema=1; kind=$sourceKind; version=$version; sha256=$sha256}
+    $changedClient = !$selected -or $selected.sha256 -cne $sha256 -or $selected.source_sha256 -cne $identity.source_sha256
+    if ($selected -and $selected.sha256 -cne $sha256) {
+        $env:CIRNET_TOOLCHAINS_ROOT = $Root
+        $null = Invoke-ToolchainsRequest @{action='status'}
+    }
+    if ($changedClient) {
+        Update-ToolchainsJson $clientRecord @{schema=1; kind=$sourceKind; version=$version; sha256=$sha256; source_sha256=$identity.source_sha256; revision=$identity.revision; protocol=$identity.protocol; capabilities=$identity.capabilities}
     }
 
     $config = Join-Path $Root 'config.json'
@@ -354,14 +446,6 @@ try {
     if ($StartService -or $Repository -or $Workspace) { $service = Invoke-ToolchainsRequest @{action='status'} }
     if ($Workspace) {
         $WorkspaceRoot = (Resolve-Path -LiteralPath $WorkspaceRoot).ProviderPath
-        if (!$PreviewOnly) {
-            $bootstrapProfile = @{repository=$Root; additional_tools=@('git')}
-            $gitPreview = Invoke-ToolchainsRequest @{action='preview';profile=$bootstrapProfile;operation='setup';offline=[bool]$Offline}
-            if ($gitPreview.environment.missing.git) {
-                $gitJob = Submit-SetupPlan $bootstrapProfile $gitPreview
-                if ($gitJob.phase -ne 'succeeded') { throw "Workspace Git provisioning ended with job $($gitJob.id) $($gitJob.phase). $($gitJob.error)" }
-            }
-        }
         $selection = Invoke-ToolchainsRequest @{action='workspace';root=$WorkspaceRoot;repositories=@($Repository | Where-Object { $_ })}
         $Repository = @(foreach ($entry in $selection.repositories) {
             $checkout = $entry.repository -replace '^\\\\\?\\', ''
@@ -378,10 +462,6 @@ try {
             if ($tools.Count) { $profile.additional_tools = $tools }
             $preview = @{action='preview'; profile=$profile; operation='setup'; offline=[bool]$Offline}
             $plan = Invoke-ToolchainsRequest $preview
-            if ($PreviewOnly) {
-                $results += [pscustomobject]@{repository=$path; preview=$plan; ready=(!$plan.environment.missing.PSObject.Properties.Name)}
-                continue
-            }
             $installerReview = @($plan.steps | Where-Object requires_approval)
             if ($installerReview.Count) {
                 Write-Warning "$path requires individual installer approval. Independent steps will run. Review the remaining plan with cnl tools setup."
@@ -428,5 +508,6 @@ try {
     $env:RUSTUP_AUTO_INSTALL = $oldRustupAuto
     $env:RUSTUP_DIST_SERVER = $oldDist
     $env:RUSTUP_UPDATE_ROOT = $oldUpdate
-    $lock.Dispose()
+    $env:CIRNET_TOOLCHAINS_BUILD_REVISION = $oldBuildRevision
+    if ($lock) { $lock.Dispose() }
 }

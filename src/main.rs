@@ -23,16 +23,24 @@ fn run() -> Result<()> {
             println!("cirnet-toolchains {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
+        [arg] if arg == "--identity" => {
+            println!("{}", cirnet_toolchains::client_identity());
+            Ok(())
+        }
         [arg] if arg == "serve" => serve(),
         #[cfg(windows)]
         [arg] if arg == "__provider-worker" => cirnet_toolchains::provider_worker(),
-        [arg] if arg == "request" => request(false),
-        [arg, flag] if arg == "request" && flag == "--start" => request(true),
-        _ => bail!("Usage: cirnet-toolchains request [--start] | serve | --version"),
+        [arg] if arg == "request" => request(false, false),
+        [arg, flag] if arg == "request" && flag == "--start" => request(true, false),
+        #[cfg(windows)]
+        [arg, flag] if arg == "request" && flag == "--local-preview" => request(false, true),
+        _ => bail!(
+            "Usage: cirnet-toolchains request [--start|--local-preview] | serve | --version | --identity"
+        ),
     }
 }
 
-fn request(start: bool) -> Result<()> {
+fn request(start: bool, preview: bool) -> Result<()> {
     let mut input = Vec::new();
     std::io::stdin()
         .take((MAX_FRAME + 1) as u64)
@@ -42,6 +50,14 @@ fn request(start: bool) -> Result<()> {
         "Invalid request size"
     );
     let request: Request = serde_json::from_slice(&input).context("Invalid Toolchains request")?;
+    #[cfg(windows)]
+    if preview {
+        let reply = cirnet_toolchains::preview_request(request);
+        println!("{}", serde_json::to_string(&reply)?);
+        return Ok(());
+    }
+    #[cfg(not(windows))]
+    let _ = preview;
     let reply = client(&request, start)
         .unwrap_or_else(|error| Reply::failure("service_unavailable", format!("{error:#}")));
     println!("{}", serde_json::to_string(&reply)?);

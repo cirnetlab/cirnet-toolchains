@@ -344,7 +344,8 @@ pub(crate) fn preview(
             }
             (Some(identity), Some(package))
                 if operation == Operation::Repair
-                    && matches!(identity.source.as_str(), "portable_zip" | "cargo_source")
+                    && ((tool == "node" && environment.missing.contains_key("npm"))
+                        || (tool == "python" && environment.missing.contains_key("pip")))
                     && package.matches_version(&tool, &identity.version) =>
             {
                 ("install", Some(package))
@@ -601,6 +602,10 @@ fn install(
     let store = registry.package_store(tool);
     let base = store.join("packages").join(tool);
     fs::create_dir_all(&base)?;
+    ensure!(
+        base.canonicalize()? == base,
+        "Package directory must not redirect"
+    );
     let stage = tempfile::Builder::new()
         .prefix("staging-")
         .tempdir_in(&base)?;
@@ -932,7 +937,7 @@ fn install_web(
     let environment = registry.resolve_with(
         &selected.repository,
         selected.revision.as_deref(),
-        false,
+        selected.verification,
         &["npm".into()],
     )?;
     let npm = environment
@@ -950,104 +955,160 @@ fn install_web(
         .keys()
         .find(|path| path.file_name().is_some_and(|name| name == "npm-cli.js"))
         .context("The npm CLI identity is missing")?;
-    if !target.is_dir() {
-        let (_, lock) = registry
-            .web_inputs(
-                &selected.repository,
-                selected.revision.as_deref(),
-                &selected.inputs,
-            )?
-            .context("npm package inputs are missing")?;
-        let (manifest, lock) = staged_web_lock(id, &lock)?;
-        let parent = target.parent().context("Invalid shared npm storage")?;
-        fs::create_dir_all(parent)?;
-        let stage = tempfile::tempdir_in(parent)?;
-        fs::write(stage.path().join("package.json"), manifest)?;
-        fs::write(stage.path().join("package-lock.json"), lock)?;
-        let user_config = stage.path().join("user.npmrc");
-        let global_config = stage.path().join("global.npmrc");
-        fs::write(&user_config, [])?;
-        fs::write(&global_config, [])?;
-        let mut command = Command::new(&node.executable);
-        command
-            .current_dir(stage.path())
-            .env_remove("NODE_OPTIONS")
-            .env_remove("NODE_PATH")
-            .arg(cli)
-            .args([
-                "ci",
-                "--ignore-scripts",
-                "--include=dev",
-                "--no-audit",
-                "--no-fund",
-                "--registry=https://registry.npmjs.org/",
-            ])
-            .arg("--userconfig")
-            .arg(&user_config)
-            .arg("--globalconfig")
-            .arg(&global_config)
-            .arg("--cache")
-            .arg(registry.stores()[2].join("npm-cache"));
-        if offline {
-            command.arg("--offline");
-        }
-        run(&command, stop, SOURCE_TIMEOUT, log)?;
-        let proof = Registry::web_proof(stage.path(), id)
-            .context("Installed npm entry points are missing")?;
-        write_json(&stage.path().join("package-proof.json"), &proof)?;
-        checkpoint(stop)?;
-        fs::rename(stage.path(), &target)?;
-    }
-    let receipt: std::collections::BTreeMap<PathBuf, String> =
-        crate::store::read_json(&target.join("package-proof.json"))?
-            .context("Retained npm package has no receipt")?;
+    let (_, lock) = registry
+        .web_inputs(
+            &selected.repository,
+            selected.revision.as_deref(),
+            &selected.inputs,
+        )?
+        .context("npm package inputs are missing")?;
+    let (manifest, lock) = staged_web_lock(id, &lock)?;
+
+    let generations = target.join("generations");
+    fs::create_dir_all(&generations)?;
+    // Windows CreateProcess requires a short working directory even when the final generation can use a long path.
+    let staging = registry.stores()[2].join("stage");
+    fs::create_dir_all(&staging)?;
     ensure!(
-        Registry::web_proof(&target, id) == Some(receipt),
-        "Retained npm package entry points failed integrity verification"
+        generations.canonicalize()? == generations && staging.canonicalize()? == staging,
+        "npm storage must not redirect"
     );
-    if id == "playwright" {
-        let receipt = target.join("browser-proof.json");
-        let modules = target.join("node_modules");
-        if let Some(expected) = crate::store::read_json(&receipt)? {
-            ensure!(
-                registry.browser_files(&modules) == Some(expected),
-                "Retained Chromium installation failed integrity verification"
-            );
-            return Ok(());
-        }
-        ensure!(
-            !offline,
-            "Playwright Chromium assets are missing from the retained cache"
-        );
-        let cli = target.join("node_modules/playwright/cli.js");
-        let browsers = crate::store::display_path(&registry.stores()[2].join("browsers"));
-        let mut command = Command::new(&node.executable);
-        for (name, _) in std::env::vars_os().filter(|(name, _)| {
-            name.to_string_lossy()
-                .to_ascii_uppercase()
-                .starts_with("PLAYWRIGHT_")
-        }) {
-            command.env_remove(name);
-        }
-        run(
-            command
-                .current_dir(&target)
-                .env_remove("NODE_OPTIONS")
-                .env_remove("NODE_PATH")
-                .env("PLAYWRIGHT_BROWSERS_PATH", &browsers)
-                .env("PLAYWRIGHT_SKIP_BROWSER_GC", "1")
-                .arg(cli)
-                .args(["install", "chromium"]),
-            stop,
-            Duration::from_secs(300),
-            log,
-        )?;
-        let proof = registry
-            .browser_files(&modules)
-            .context("Chromium and headless shell were not installed")?;
-        write_json(&receipt, &proof)?;
+    let stage = tempfile::Builder::new()
+        .prefix("npm-")
+        .tempdir_in(&staging)?;
+    let name = generation_name(&stage)?;
+    let destination = generations.join(&name);
+    fs::write(stage.path().join("package.json"), manifest)?;
+    fs::write(stage.path().join("package-lock.json"), lock)?;
+    let user_config = stage.path().join("user.npmrc");
+    let global_config = stage.path().join("global.npmrc");
+    fs::write(&user_config, [])?;
+    fs::write(&global_config, [])?;
+    let mut command = Command::new(&node.executable);
+    command
+        .current_dir(stage.path())
+        .env_remove("NODE_OPTIONS")
+        .env_remove("NODE_PATH")
+        .arg(cli)
+        .args([
+            "ci",
+            "--ignore-scripts",
+            "--include=dev",
+            "--no-audit",
+            "--no-fund",
+            "--registry=https://registry.npmjs.org/",
+        ])
+        .arg("--userconfig")
+        .arg(&user_config)
+        .arg("--globalconfig")
+        .arg(&global_config)
+        .arg("--cache")
+        .arg(registry.stores()[2].join("npm-cache"));
+    if offline {
+        command.arg("--offline");
     }
+    run(&command, stop, SOURCE_TIMEOUT, log)?;
+    let proof =
+        Registry::web_proof(stage.path(), id).context("Installed npm entry points are missing")?;
+    if id == "playwright" {
+        let modules = stage.path().join("node_modules");
+        let browsers = match Registry::web_generations(&target).find_map(|previous| {
+            registry
+                .verified_browser(&previous, &modules)
+                .map(|(root, _)| root)
+        }) {
+            Some(root) => root,
+            None => {
+                ensure!(
+                    !offline,
+                    "Verified Chromium is unavailable offline. Retain a valid generation or repair online."
+                );
+                provision_browser(registry, &node.executable, &modules, stop, log)?
+            }
+        };
+        let mut verification = Registry::browser_files(&modules, &browsers)
+            .context("Chromium and headless shell were not installed")?;
+        let manifest = modules.join("playwright-core/browsers.json");
+        let manifest_digest = verification
+            .remove(&manifest)
+            .context("Browser manifest is absent")?;
+        verification.insert(
+            destination.join("node_modules/playwright-core/browsers.json"),
+            manifest_digest,
+        );
+        write_json(&stage.path().join("browser-proof.json"), &verification)?;
+        if browsers.parent() == Some(registry.browser_store().as_path()) {
+            write_json(
+                &stage.path().join("browser-generation.json"),
+                &browsers
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .context("Browser generation name is invalid")?,
+            )?;
+        }
+    }
+    write_json(&stage.path().join("package-proof.json"), &proof)?;
+    write_json(
+        &stage.path().join("tree-proof.json"),
+        &Registry::web_tree(stage.path())?,
+    )?;
+    checkpoint(stop)?;
+    fs::rename(stage.path(), &destination).context("Activate verified npm generation")?;
     Ok(())
+}
+
+fn generation_name(stage: &tempfile::TempDir) -> Result<String> {
+    let suffix = stage
+        .path()
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("Invalid staging directory")?;
+    Ok(format!(
+        "install-{:016x}-{suffix}",
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+    ))
+}
+
+fn provision_browser(
+    registry: &Registry,
+    node: &Path,
+    modules: &Path,
+    stop: &AtomicBool,
+    log: &mut File,
+) -> Result<PathBuf> {
+    let root = registry.browser_store();
+    fs::create_dir_all(&root)?;
+    ensure!(
+        root.canonicalize()? == root,
+        "Browser storage must not redirect"
+    );
+    let stage = tempfile::Builder::new().prefix("s-").tempdir_in(&root)?;
+    let mut command = Command::new(node);
+    for (name, _) in std::env::vars_os().filter(|(name, _)| {
+        name.to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("PLAYWRIGHT_")
+    }) {
+        command.env_remove(name);
+    }
+    command
+        .current_dir(stage.path())
+        .env_remove("NODE_OPTIONS")
+        .env_remove("NODE_PATH")
+        .env(
+            "PLAYWRIGHT_BROWSERS_PATH",
+            crate::store::display_path(stage.path()),
+        )
+        .env("PLAYWRIGHT_SKIP_BROWSER_GC", "1")
+        .arg(modules.join("playwright/cli.js"))
+        .args(["install", "chromium"]);
+    run(&command, stop, Duration::from_secs(300), log)?;
+    Registry::browser_files(modules, stage.path())
+        .context("Chromium and headless shell were not installed")?;
+    checkpoint(stop)?;
+    let destination = root.join(generation_name(&stage)?);
+    fs::rename(stage.path(), &destination).context("Publish verified browser generation")?;
+    Ok(destination)
 }
 
 fn staged_web_lock(id: &str, bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
@@ -1227,8 +1288,8 @@ fn cache(
 ) -> Result<PathBuf> {
     let former = previous.join("cache").join(&artifact.sha256);
     if previous != managed
-        && former.is_file()
-        && fs::metadata(&former)?.len() <= MAX_DOWNLOAD
+        && fs::symlink_metadata(&former)
+            .is_ok_and(|metadata| metadata.is_file() && metadata.len() <= MAX_DOWNLOAD)
         && file_digest(&former)? == artifact.sha256
     {
         writeln!(log, "legacy cache hit {}", artifact.sha256)?;
@@ -1236,13 +1297,18 @@ fn cache(
     }
     let folder = managed.join("cache");
     fs::create_dir_all(&folder)?;
+    ensure!(
+        folder.canonicalize()? == folder,
+        "Package cache must not redirect"
+    );
     let destination = folder.join(&artifact.sha256);
     if destination.exists() {
+        let metadata = fs::symlink_metadata(&destination)?;
         ensure!(
-            fs::metadata(&destination)?.len() <= MAX_DOWNLOAD,
-            "Cached artifact exceeds size limit"
+            metadata.is_file(),
+            "Cached artifact must be an ordinary file"
         );
-        if file_digest(&destination)? == artifact.sha256 {
+        if metadata.len() <= MAX_DOWNLOAD && file_digest(&destination)? == artifact.sha256 {
             writeln!(log, "cache hit {}", artifact.sha256)?;
             return Ok(destination);
         }

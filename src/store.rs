@@ -17,14 +17,27 @@ const MAX_JSON: u64 = 4 * 1024 * 1024;
 pub struct Root(PathBuf);
 
 impl Root {
-    pub fn open() -> Result<Self> {
-        let path = match env::var_os("CIRNET_TOOLCHAINS_ROOT") {
+    fn configured() -> Result<PathBuf> {
+        Ok(match env::var_os("CIRNET_TOOLCHAINS_ROOT") {
             Some(path) => PathBuf::from(path),
             None => PathBuf::from(env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is missing")?)
                 .join("CIRNETLAB")
                 .join("Toolchains"),
-        };
-        Self::at(&path)
+        })
+    }
+
+    pub fn open() -> Result<Self> {
+        Self::at(&Self::configured()?)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn existing() -> Result<Self> {
+        let path = Self::configured()?;
+        ensure!(
+            path.join("client.json").is_file(),
+            "Initialize Toolchains explicitly with Setup.ps1 before previewing"
+        );
+        Ok(Self(Self::local_path(&path)?))
     }
 
     pub fn at(path: &Path) -> Result<Self> {

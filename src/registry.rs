@@ -427,7 +427,7 @@ impl Registry {
         ensure!(root.is_dir(), "Workspace must be a local directory");
         let git = self
             .discover("git", &Requirement::default(), None)
-            .context("Workspace discovery needs Git. Provision it with --tool git first.")?;
+            .context("Workspace discovery needs Git. Provision Git explicitly for an existing local directory with Setup.ps1 -Repository <directory> -AdditionalTool git, or configure an installed Git executable.")?;
         let explicit = !repositories.is_empty();
         let candidates = if explicit {
             repositories
@@ -1016,14 +1016,24 @@ impl Registry {
                 "npm" => node.as_ref().and_then(|node| self.npm(node, &requirement)),
                 "python" => python.clone(),
                 "pip" => python.as_ref().and_then(|python| self.pip(python)),
-                "eslint" | "playwright" | "vitest" => self.javascript_tool(
-                    &repository,
-                    revision,
-                    &inputs,
-                    &id,
-                    &requirement,
-                    node.as_ref(),
-                ),
+                "eslint" | "playwright" | "vitest" => self
+                    .javascript_tool(
+                        &repository,
+                        revision,
+                        &inputs,
+                        &id,
+                        &requirement,
+                        node.as_ref(),
+                    )
+                    .map(|(identity, browsers)| {
+                        if let Some(root) = browsers {
+                            variables.insert(
+                                "PLAYWRIGHT_BROWSERS_PATH".into(),
+                                crate::store::display_path(&root),
+                            );
+                        }
+                        identity
+                    }),
                 "rust-src" | "llvm-tools-preview" => {
                     rustc.as_ref().and_then(|tool| rust_component(&id, tool))
                 }
@@ -1133,6 +1143,13 @@ impl Registry {
         let tool = self.catalog.tools.get(id)?;
         let executable = exe_name(&tool.executable);
         let mut paths = Vec::new();
+        let managed_roots = [
+            self.managed_path(),
+            &self.development,
+            &self.testing,
+            self.root.path(),
+        ]
+        .map(|root| root.join("packages"));
         if let Some(bin) = paired_bin {
             paths.push((bin.join(&executable), "paired".into(), None));
         } else {
@@ -1250,7 +1267,11 @@ impl Registry {
             .into_iter()
             .filter_map(|(path, source, expected)| {
                 let path = path.canonicalize().ok()?;
-                if !path.is_file() || !seen.insert(path.clone()) {
+                if !path.is_file()
+                    || (expected.is_none()
+                        && managed_roots.iter().any(|root| path.starts_with(root)))
+                    || !seen.insert(path.clone())
+                {
                     return None;
                 }
                 let sha256 = file_digest(&path).ok()?;
@@ -1373,7 +1394,114 @@ impl Registry {
             .collect()
     }
 
-    pub(crate) fn browser_files(&self, modules: &Path) -> Option<BTreeMap<PathBuf, String>> {
+    pub(crate) fn web_generations(root: &Path) -> impl Iterator<Item = PathBuf> {
+        directories(&root.join("generations"))
+            .into_iter()
+            .rev()
+            .filter(|path| {
+                path.file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with("install-"))
+            })
+            .chain(std::iter::once(root.to_owned()))
+    }
+
+    fn asset_files(
+        root: &Path,
+        directory: &Path,
+        entries: &mut BTreeMap<PathBuf, String>,
+    ) -> Result<()> {
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            let path = entry.path();
+            let kind = entry.file_type()?;
+            ensure!(
+                path.canonicalize()? == path,
+                "managed asset redirects outside its generation"
+            );
+            if kind.is_dir() {
+                Self::asset_files(root, &path, entries)?;
+            } else {
+                ensure!(kind.is_file(), "managed assets must be ordinary files");
+                ensure!(
+                    entries.len() < 32_768,
+                    "Too many files in managed asset generation"
+                );
+                entries.insert(path.strip_prefix(root)?.to_owned(), file_digest(&path)?);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn web_tree(root: &Path) -> Result<String> {
+        let mut entries = BTreeMap::new();
+        Self::asset_files(root, &root.join("node_modules"), &mut entries)?;
+        Ok(digest(&serde_json::to_vec(&entries)?))
+    }
+
+    pub(crate) fn verified_web(root: &Path, id: &str) -> bool {
+        let Ok(Some(receipt)) =
+            read_json::<BTreeMap<PathBuf, String>>(&root.join("package-proof.json"))
+        else {
+            return false;
+        };
+        if Self::web_proof(root, id).as_ref() != Some(&receipt) {
+            return false;
+        }
+        if root
+            .parent()
+            .and_then(Path::file_name)
+            .is_some_and(|name| name == "generations")
+        {
+            let recorded = read_json::<String>(&root.join("tree-proof.json"))
+                .ok()
+                .flatten();
+            return recorded.is_some() && Self::web_tree(root).ok() == recorded;
+        }
+        true
+    }
+
+    pub(crate) fn browser_store(&self) -> PathBuf {
+        self.testing.join("b")
+    }
+
+    pub(crate) fn verified_browser(
+        &self,
+        generation: &Path,
+        modules: &Path,
+    ) -> Option<(PathBuf, BTreeMap<PathBuf, String>)> {
+        let selected = read_json::<String>(&generation.join("browser-generation.json")).ok()?;
+        let root = if let Some(name) = selected {
+            if !name.starts_with("install-")
+                || !safe_relative(Path::new(&name))
+                || Path::new(&name).components().count() != 1
+            {
+                return None;
+            }
+            self.browser_store().join(name)
+        } else {
+            self.testing.join("browsers")
+        };
+        if root.canonicalize().ok()? != root {
+            return None;
+        }
+        let actual = Self::browser_files(modules, &root)?;
+        let recorded =
+            read_json::<BTreeMap<PathBuf, String>>(&generation.join("browser-proof.json"))
+                .ok()??;
+        let expected: BTreeMap<_, _> = actual
+            .iter()
+            .map(|(path, hash)| {
+                let archive_path = path
+                    .strip_prefix(modules)
+                    .ok()
+                    .map(|path| generation.join("node_modules").join(path));
+                (archive_path.unwrap_or_else(|| path.clone()), hash.clone())
+            })
+            .collect();
+        (recorded == expected).then_some((root, actual))
+    }
+
+    pub(crate) fn browser_files(modules: &Path, root: &Path) -> Option<BTreeMap<PathBuf, String>> {
         let manifest = modules.join("playwright-core/browsers.json");
         let metadata: serde_json::Value = read_json(&manifest).ok()??;
         let mut proof = BTreeMap::from([(manifest.clone(), file_digest(&manifest).ok()?)]);
@@ -1398,10 +1526,10 @@ impl Registry {
             if revision.is_empty() || !revision.bytes().all(|byte| byte.is_ascii_digit()) {
                 return None;
             }
-            let directory = self
-                .testing
-                .join("browsers")
-                .join(format!("{}-{revision}", browser.replace('-', "_")));
+            let directory = root.join(format!("{}-{revision}", browser.replace('-', "_")));
+            if directory.canonicalize().ok()? != directory {
+                return None;
+            }
             if !directory.join("INSTALLATION_COMPLETE").is_file() {
                 return None;
             }
@@ -1414,7 +1542,13 @@ impl Registry {
             if !path.starts_with(&directory) {
                 return None;
             }
-            proof.insert(path.clone(), file_digest(&path).ok()?);
+            let mut files = BTreeMap::new();
+            Self::asset_files(root, &directory, &mut files).ok()?;
+            proof.extend(
+                files
+                    .into_iter()
+                    .map(|(file, hash)| (root.join(file), hash)),
+            );
         }
         Some(proof)
     }
@@ -1427,7 +1561,7 @@ impl Registry {
         id: &str,
         requirement: &Requirement,
         node: Option<&Identity>,
-    ) -> Option<Identity> {
+    ) -> Option<(Identity, Option<PathBuf>)> {
         let node = node?;
         let (name, file) = Self::web_package(id)?;
         let expected = self.web_version(repository, revision, id, inputs).ok()??;
@@ -1435,20 +1569,10 @@ impl Registry {
             return None;
         }
         let shared = self.web_root(inputs, id)?;
-        let mut roots = vec![shared.clone()];
-        if revision.is_none() {
-            roots.push(repository.to_path_buf());
-        }
+        let roots = Self::web_generations(&shared)
+            .filter(|path| Self::verified_web(path, id))
+            .chain((revision.is_none() && id != "playwright").then(|| repository.to_path_buf()));
         for root in roots {
-            if root == shared {
-                let receipt =
-                    read_json::<BTreeMap<PathBuf, String>>(&root.join("package-proof.json"))
-                        .ok()
-                        .flatten();
-                if receipt.is_none() || receipt != Self::web_proof(&root, id) {
-                    continue;
-                }
-            }
             let modules = root.join("node_modules");
             let package = modules.join(name);
             let manifest = package.join("package.json");
@@ -1468,27 +1592,38 @@ impl Registry {
                 (entry.clone(), file_digest(&entry).ok()?),
                 (manifest.clone(), file_digest(&manifest).ok()?),
             ]);
-            if id == "playwright" {
-                let proof = self.browser_files(&modules)?;
-                let receipt = read_json::<BTreeMap<PathBuf, String>>(
-                    &self.web_root(inputs, id)?.join("browser-proof.json"),
-                )
-                .ok()??;
-                if receipt != proof {
-                    return None;
-                }
-                entrypoints.extend(proof);
-            }
-            return Some(Identity {
-                tool: id.into(),
-                executable: node.executable.clone(),
-                version: expected,
-                sha256: node.sha256.clone(),
-                source: "npm_lock".into(),
-                tier: Some(Tier::Testing),
-                package_sha256: inputs.get("package-lock.json").cloned(),
-                entrypoints,
-            });
+            let browsers = if id == "playwright" {
+                let Some((root, proof)) = self.verified_browser(&root, &modules) else {
+                    continue;
+                };
+                entrypoints.extend(proof.into_iter().filter(|(path, _)| {
+                    matches!(
+                        path.file_name().and_then(|name| name.to_str()),
+                        Some(
+                            "browsers.json"
+                                | "chrome.exe"
+                                | "chrome-headless-shell.exe"
+                                | "headless_shell.exe"
+                        )
+                    )
+                }));
+                Some(root)
+            } else {
+                None
+            };
+            return Some((
+                Identity {
+                    tool: id.into(),
+                    executable: node.executable.clone(),
+                    version: expected,
+                    sha256: node.sha256.clone(),
+                    source: "npm_lock".into(),
+                    tier: Some(Tier::Testing),
+                    package_sha256: inputs.get("package-lock.json").cloned(),
+                    entrypoints,
+                },
+                browsers,
+            ));
         }
         None
     }

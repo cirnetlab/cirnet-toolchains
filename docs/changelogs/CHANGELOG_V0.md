@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Bind bootstrap client selection to source bytes and protocol capabilities, and use read-only workspace and repository previews.
+- Repair damaged npm and Chromium assets through verified generations while retaining previous installations and enforcing offline limits.
+
 - Separate development and testing tool storage, provision reviewed providers by tier, and recover retained testing packages from new service state.
 - Discover CIRNETLAB workspace checkouts and provision independent repository profiles, including explicit tool requirements for external projects.
 
