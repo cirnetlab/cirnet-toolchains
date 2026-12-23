@@ -17,6 +17,7 @@ use crate::{
 };
 
 const REPOSITORY_INPUTS: &[&str] = &[
+    "cirnet-toolchain.json",
     "Cargo.toml",
     "Cargo.lock",
     "rust-toolchain.toml",
@@ -87,15 +88,104 @@ pub struct Requirement {
     pub python_spec: Option<String>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ToolchainManifest {
+    schema: u32,
+    #[serde(deserialize_with = "unique_tool_constraints")]
+    tools: BTreeMap<String, ManifestConstraint>,
+}
+
+fn unique_tool_constraints<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<String, ManifestConstraint>, D::Error> {
+    struct Tools;
+    impl<'de> serde::de::Visitor<'de> for Tools {
+        type Value = BTreeMap<String, ManifestConstraint>;
+
+        fn expecting(&self, output: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            output.write_str("a map of unique tool IDs to constraints")
+        }
+
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> std::result::Result<Self::Value, A::Error> {
+            let mut tools = BTreeMap::new();
+            while let Some((id, constraint)) = map.next_entry::<String, ManifestConstraint>()? {
+                if tools.contains_key(&id) {
+                    return Err(serde::de::Error::custom(format!(
+                        "Duplicate tool requirement {id}"
+                    )));
+                }
+                tools.insert(id, constraint);
+            }
+            Ok(tools)
+        }
+    }
+    deserializer.deserialize_map(Tools)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManifestConstraint {
+    minimum: Option<String>,
+    exact: Option<String>,
+}
+
+#[cfg(windows)]
+pub(crate) struct WorkspaceDiscovery {
+    pub repositories: BTreeMap<PathBuf, String>,
+    pub skipped: BTreeMap<PathBuf, WorkspaceDiagnostic>,
+}
+
+#[cfg(windows)]
+#[derive(Serialize)]
+pub(crate) struct WorkspaceDiagnostic {
+    pub reason: String,
+    pub blocked: bool,
+}
+
 impl Requirement {
+    fn apply_constraint(&mut self, tool: &str, constraint: ManifestConstraint) -> Result<()> {
+        for value in [&constraint.minimum, &constraint.exact]
+            .into_iter()
+            .flatten()
+        {
+            ensure!(
+                version_tuple(value).is_some()
+                    && value
+                        .split('.')
+                        .all(|part| !part.is_empty()
+                            && part.bytes().all(|byte| byte.is_ascii_digit())),
+                "Invalid version constraint for {tool}: {value}"
+            );
+        }
+        if let Some(exact) = constraint.exact {
+            ensure!(
+                self.exact.as_ref().is_none_or(|old| *old == exact),
+                "Conflicting exact versions for {tool}: {} and {exact}",
+                self.exact.as_deref().unwrap_or_default()
+            );
+            self.exact = Some(exact);
+        }
+        if constraint.minimum.as_deref().and_then(version_order)
+            > self.minimum.as_deref().and_then(version_order)
+        {
+            self.minimum = constraint.minimum;
+        }
+        Ok(())
+    }
+
     pub(crate) fn accepts(&self, value: &str) -> bool {
         let Some(version) = version_tuple(value) else {
             return false;
         };
-        self.minimum
-            .as_deref()
-            .is_none_or(|min| version_tuple(min).is_some_and(|min| version >= min))
-            && self.exact.as_deref().is_none_or(|exact| value == exact)
+        self.minimum.as_deref().is_none_or(|min| {
+            version_order(value)
+                .zip(version_order(min))
+                .is_some_and(|(actual, minimum)| actual >= minimum)
+        }) && self.exact.as_deref().is_none_or(|exact| value == exact)
             && self
                 .node_engine
                 .as_deref()
@@ -391,6 +481,35 @@ impl Registry {
         }
     }
 
+    #[cfg(windows)]
+    pub(crate) fn has_generation(
+        &self,
+        tool: &str,
+        version: &str,
+        inputs: &BTreeMap<String, String>,
+    ) -> bool {
+        if Self::web_package(tool).is_some()
+            && let Some(root) = self.web_root(inputs, tool)
+        {
+            return Self::web_generations(&root).any(|path| path.join("node_modules").is_dir());
+        }
+        let stores = [
+            self.package_store(tool),
+            self.managed_path(),
+            self.root.path(),
+        ];
+        stores.into_iter().any(|store| {
+            directories(&store.join("packages").join(tool))
+                .into_iter()
+                .any(|path| {
+                    read_json::<Receipt>(&path.join("receipt.json"))
+                        .ok()
+                        .flatten()
+                        .is_some_and(|receipt| receipt.tool == tool && receipt.version == version)
+                })
+        })
+    }
+
     pub(crate) fn stores(&self) -> [&Path; 3] {
         [&self.managed, &self.development, &self.testing]
     }
@@ -422,7 +541,7 @@ impl Registry {
         &self,
         root: &Path,
         repositories: &[PathBuf],
-    ) -> Result<BTreeMap<PathBuf, String>> {
+    ) -> Result<WorkspaceDiscovery> {
         let root = Root::local_path(root)?;
         ensure!(root.is_dir(), "Workspace must be a local directory");
         let git = self
@@ -443,29 +562,48 @@ impl Registry {
             candidates.len() <= 512,
             "Select at most 512 workspace directories"
         );
-        let mut result = BTreeMap::new();
+        let mut result = WorkspaceDiscovery {
+            repositories: BTreeMap::new(),
+            skipped: BTreeMap::new(),
+        };
         for candidate in candidates {
-            let path = match candidate.canonicalize() {
-                Ok(path) => path,
-                Err(_) if !explicit => continue,
-                Err(error) => return Err(error).with_context(|| candidate.display().to_string()),
-            };
-            if path != root && path.starts_with(&root) && path.join(".git").exists() {
-                let origin = match local_origin(&git.executable, &path) {
-                    Ok(origin) => origin,
-                    Err(_) if !explicit => continue,
-                    Err(error) => return Err(error).with_context(|| path.display().to_string()),
+            if !explicit && candidate.is_file() {
+                continue;
+            }
+            let mut blocked = true;
+            let inspected = (|| {
+                let path = candidate.canonicalize().context("Cannot access checkout")?;
+                ensure!(
+                    path != root && path.starts_with(&root),
+                    "Checkout must be inside the selected workspace"
+                );
+                if let Err(error) = fs::symlink_metadata(path.join(".git")) {
+                    blocked = explicit || error.kind() != std::io::ErrorKind::NotFound;
+                    return Err(error).context("No accessible .git metadata");
+                }
+                crate::source::verify_worktree(&git.executable, &path)?;
+                let origin = local_origin(&git.executable, &path)?
+                    .context("Configure the canonical CIRNETLAB Git origin")?;
+                let Some(id) = repository_id(&origin) else {
+                    blocked = explicit;
+                    bail!("Git origin is outside CIRNETLAB or has an unsupported name");
                 };
-                if let Some(id) = origin.as_deref().and_then(repository_id) {
-                    result.insert(path, id);
-                    continue;
+                Ok::<_, anyhow::Error>((path, id))
+            })();
+            match inspected {
+                Ok((path, id)) => {
+                    result.repositories.insert(path, id);
+                }
+                Err(error) => {
+                    result.skipped.insert(
+                        candidate,
+                        WorkspaceDiagnostic {
+                            reason: format!("{error:#}"),
+                            blocked,
+                        },
+                    );
                 }
             }
-            ensure!(
-                !explicit,
-                "Not a CIRNETLAB checkout inside the workspace: {}",
-                candidate.display()
-            );
         }
         Ok(result)
     }
@@ -473,14 +611,11 @@ impl Registry {
     #[cfg(windows)]
     pub(crate) fn workspace_tools(path: &Path) -> Result<Vec<String>> {
         let source = Source::working_tree(path);
-        if source.read("package-lock.json")?.is_none() {
-            return Ok(Vec::new());
-        }
         let Some(manifest) = source.read("package.json")? else {
             return Ok(Vec::new());
         };
         let manifest: serde_json::Value = serde_json::from_str(&manifest)?;
-        Ok([
+        let tools = [
             ("eslint", "eslint"),
             ("vitest", "vitest"),
             ("playwright", "@playwright/test"),
@@ -493,9 +628,12 @@ impl Registry {
                 .any(|key| manifest[*key][*package].is_string())
         })
         .map(|(id, _)| id.into())
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .collect())
+        .collect::<BTreeSet<_>>();
+        ensure!(
+            tools.is_empty() || source.read("package-lock.json")?.is_some(),
+            "Commit a reviewed npm package-lock.json for the declared test tools"
+        );
+        Ok(tools.into_iter().collect())
     }
 
     pub fn profiles() -> &'static [&'static str] {
@@ -546,12 +684,12 @@ impl Registry {
         } else {
             None
         };
-        let origin = git
-            .as_ref()
-            .filter(|_| repository.join(".git").exists())
-            .map(|git| local_origin(&git.executable, repository))
-            .transpose()?
-            .flatten();
+        let origin = if let Some(git) = git.as_ref().filter(|_| repository.join(".git").exists()) {
+            crate::source::verify_worktree(&git.executable, repository)?;
+            local_origin(&git.executable, repository)?
+        } else {
+            None
+        };
         if revision.is_none()
             && let Some(git) = &git
             && let Some(head) = crate::source::working_head(&git.executable, repository)?
@@ -713,6 +851,10 @@ impl Registry {
                 .as_str()
                 .and_then(|value| value.strip_prefix("npm@"))
                 .map(|value| value.split('+').next().unwrap_or(value).to_owned());
+            ensure!(
+                parsed["packageManager"].is_null() || npm.is_some(),
+                "Unsupported packageManager in package.json; this Toolchains catalog provides npm"
+            );
             if parsed["scripts"].is_object() || npm.is_some() {
                 requirements.entry("npm".into()).or_default().exact = npm;
             }
@@ -770,13 +912,12 @@ impl Registry {
                         requirements.entry("qt".into()).or_default().minimum = Some(qt.into());
                     }
                 }
-                requirements.insert(
-                    "cmake".into(),
-                    Requirement {
-                        minimum,
-                        ..Requirement::default()
-                    },
-                );
+                let cmake = requirements.entry("cmake".into()).or_default();
+                if minimum.as_deref().and_then(version_tuple)
+                    > cmake.minimum.as_deref().and_then(version_tuple)
+                {
+                    cmake.minimum = minimum;
+                }
             }
         }
         let origin_id = origin.as_deref().and_then(repository_id);
@@ -830,9 +971,26 @@ impl Registry {
             }
             _ => {}
         }
+        let explicit = read("cirnet-toolchain.json", &mut inputs)?;
+        if let Some(manifest) = &explicit {
+            let manifest: ToolchainManifest =
+                serde_json::from_str(manifest).context("Read cirnet-toolchain.json")?;
+            ensure!(
+                manifest.schema == 1,
+                "Unsupported CIRNET toolchain manifest schema"
+            );
+            for (tool, constraint) in manifest.tools {
+                ensure!(
+                    self.catalog.tools.contains_key(&tool),
+                    "Unsupported tool {tool}; use a Toolchains catalog entry"
+                );
+                let requirement = requirements.entry(tool.clone()).or_default();
+                requirement.apply_constraint(&tool, constraint)?;
+            }
+        }
         ensure!(
-            !requirements.is_empty() || !additional_tools.is_empty(),
-            "No supported build requirements found in {}",
+            !requirements.is_empty() || !additional_tools.is_empty() || explicit.is_some(),
+            "No supported build requirements found in {}. Declare additional tools or an empty tools object in cirnet-toolchain.json.",
             repository.display()
         );
         ensure!(
@@ -848,7 +1006,21 @@ impl Registry {
         if let Some(rustc) = requirements.get("rustc").cloned()
             && let Some(cargo) = requirements.get_mut("cargo")
         {
-            *cargo = rustc;
+            cargo.apply_constraint(
+                "cargo",
+                ManifestConstraint {
+                    minimum: rustc.minimum,
+                    exact: rustc.exact,
+                },
+            )?;
+        }
+        for (tool, requirement) in &requirements {
+            if let Some(exact) = &requirement.exact {
+                ensure!(
+                    requirement.accepts(exact),
+                    "Conflicting constraints for {tool} {exact}"
+                );
+            }
         }
         Ok((requirements, inputs, id))
     }
@@ -885,6 +1057,8 @@ impl Registry {
         let python = self.discover("python", &default, None);
         #[cfg(windows)]
         let mut kit = crate::windows_kit::Kit::detect(
+            &default,
+            &default,
             Some(&default),
             self.config.existing_root.as_deref(),
             self.discover("qt", &default, None),
@@ -952,6 +1126,10 @@ impl Registry {
             .any(|tool| requirements.contains_key(*tool))
         {
             crate::windows_kit::Kit::detect(
+                requirements.get("msvc").unwrap_or(&Requirement::default()),
+                requirements
+                    .get("windows-sdk")
+                    .unwrap_or(&Requirement::default()),
                 requirements.get("qt"),
                 self.config.existing_root.as_deref(),
                 requirements
@@ -1879,6 +2057,17 @@ pub(crate) fn version_tuple(value: &str) -> Option<ToolVersion> {
     Some(version)
 }
 
+fn version_order(value: &str) -> Option<(ToolVersion, u64)> {
+    Some((
+        version_tuple(value)?,
+        value
+            .split('.')
+            .nth(3)
+            .and_then(|part| part.parse().ok())
+            .unwrap_or(0),
+    ))
+}
+
 fn node_range(range: &str, version: (u64, u64, u64)) -> bool {
     range.split("||").any(|clause| {
         !clause.trim().is_empty()
@@ -2022,6 +2211,55 @@ mod tests {
         assert!(!requirements["rustc"].accepts("1.99.0"));
         assert!(!requirements["go"].accepts("1.25.9"));
         assert!(requirements["cmake"].accepts("4.0.0"));
+        Ok(())
+    }
+
+    #[test]
+    fn declarative_requirements_constrain_inference_and_reject_conflicts() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        let registry = Registry::open(Root::at(scratch.path())?)?;
+        let manifest = scratch.path().join("cirnet-toolchain.json");
+        assert!(registry.requirements(scratch.path()).is_err());
+        fs::write(&manifest, r#"{"schema":1,"tools":{}}"#)?;
+        assert!(registry.requirements(scratch.path())?.0.is_empty());
+
+        fs::write(
+            scratch.path().join("package.json"),
+            r#"{"engines":{"node":">=26 <27"},"scripts":{}}"#,
+        )?;
+        fs::write(
+            &manifest,
+            r#"{"schema":1,"tools":{"node":{"exact":"26.12.1"},"windows-sdk":{"minimum":"10.0.26100.2"}}}"#,
+        )?;
+        let (requirements, inputs) = registry.requirements(scratch.path())?;
+        assert!(inputs.contains_key("cirnet-toolchain.json"));
+        assert!(requirements["node"].accepts("26.12.1"));
+        assert!(!requirements["node"].accepts("26.12.2"));
+        assert!(!requirements["windows-sdk"].accepts("10.0.26100.1"));
+        assert!(requirements.contains_key("npm"));
+
+        for (contents, expected) in [
+            (
+                r#"{"schema":1,"tools":{"node":{"exact":"24.0.0"}}}"#,
+                "Conflicting constraints",
+            ),
+            (
+                r#"{"schema":1,"tools":{"external":{"exact":"1.0.0"}}}"#,
+                "Unsupported tool",
+            ),
+            (
+                r#"{"schema":1,"tools":{"node":{"url":"https://example.invalid"}}}"#,
+                "Read cirnet-toolchain.json",
+            ),
+            (
+                r#"{"schema":1,"tools":{"node":{"exact":"26.12.1"},"node":{"exact":"24.0.0"}}}"#,
+                "Duplicate tool requirement",
+            ),
+        ] {
+            fs::write(&manifest, contents)?;
+            let error = registry.requirements(scratch.path()).unwrap_err();
+            assert!(format!("{error:#}").contains(expected));
+        }
         Ok(())
     }
 }

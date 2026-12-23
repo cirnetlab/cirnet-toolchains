@@ -24,7 +24,8 @@ use zip::ZipArchive;
 use crate::{
     protocol::{Operation, Profile},
     registry::{
-        Environment, Receipt, Registry, Requirement, exe_name, safe_relative, version_tuple,
+        Environment, Identity, Receipt, Registry, Requirement, exe_name, safe_relative,
+        version_tuple,
     },
     store::{Root, digest, file_digest, write_json},
 };
@@ -87,6 +88,13 @@ enum Provider {
 }
 
 impl Package {
+    pub(crate) fn workspace_shareable(&self) -> bool {
+        matches!(
+            self.provider,
+            Provider::PortableZip { .. } | Provider::OfficialTar { .. }
+        )
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(
             version_tuple(&self.version).is_some()
@@ -186,6 +194,23 @@ impl Package {
         actual == self.version
     }
 
+    pub(crate) fn matches_workspace_identity(
+        &self,
+        tool: &Identity,
+        lock: Option<&String>,
+    ) -> bool {
+        self.matches_version(&tool.tool, &tool.version)
+            && match &self.provider {
+                Provider::PortableZip { artifact, .. } | Provider::OfficialTar { artifact, .. } => {
+                    tool.package_sha256.as_ref() == Some(&artifact.sha256)
+                }
+                Provider::NpmLock => {
+                    tool.source == "npm_lock" && tool.package_sha256.as_ref() == lock
+                }
+                _ => true,
+            }
+    }
+
     fn requires_approval(&self) -> bool {
         matches!(
             self.provider,
@@ -276,9 +301,9 @@ pub(crate) fn preview(
         let requirement = requirements
             .remove(&tool)
             .context("Tool requirement is absent from the plan")?;
-        let node_will_install = steps
-            .iter()
-            .any(|step: &Step| step.tool == "node" && step.disposition == "install");
+        let node_will_install = steps.iter().any(|step: &Step| {
+            step.tool == "node" && matches!(step.disposition, "install" | "repair")
+        });
         let installed = environment
             .tools
             .iter()
@@ -313,17 +338,17 @@ pub(crate) fn preview(
             (None, _) if tool == "npm" && node_will_install => ("bundled", None),
             (None, _)
                 if tool == "cargo"
-                    && steps
-                        .iter()
-                        .any(|step| step.tool == "rustc" && step.disposition == "install") =>
+                    && steps.iter().any(|step| {
+                        step.tool == "rustc" && matches!(step.disposition, "install" | "repair")
+                    }) =>
             {
                 ("bundled", None)
             }
             (None, _)
                 if tool == "pip"
-                    && steps
-                        .iter()
-                        .any(|step| step.tool == "python" && step.disposition == "install") =>
+                    && steps.iter().any(|step| {
+                        step.tool == "python" && matches!(step.disposition, "install" | "repair")
+                    }) =>
             {
                 ("bundled", None)
             }
@@ -343,16 +368,21 @@ pub(crate) fn preview(
                 ("install", Some(package))
             }
             (Some(identity), Some(package))
-                if operation == Operation::Repair
+                if matches!(operation, Operation::Repair | Operation::Setup)
                     && ((tool == "node" && environment.missing.contains_key("npm"))
                         || (tool == "python" && environment.missing.contains_key("pip")))
                     && package.matches_version(&tool, &identity.version) =>
             {
-                ("install", Some(package))
+                ("repair", Some(package))
             }
             (Some(_), _) => ("reuse", None),
             (None, Some(package)) if matches!(package.provider, Provider::Manual { .. }) => {
                 ("manual", Some(package))
+            }
+            (None, Some(package))
+                if registry.has_generation(&tool, &package.version, &environment.inputs) =>
+            {
+                ("repair", Some(package))
             }
             (None, Some(package)) => ("install", Some(package)),
             (None, None) => ("manual", None),
@@ -373,7 +403,7 @@ pub(crate) fn preview(
             .collect();
         if matches!(
             disposition,
-            "install" | "bundled" | "manual" | "missing" | "offline"
+            "install" | "repair" | "bundled" | "manual" | "missing" | "offline"
         ) && !blocked_by.is_empty()
         {
             disposition = "blocked";
@@ -554,10 +584,7 @@ pub(crate) fn execute(
             .collect::<Vec<_>>(),
     )?;
     ensure!(
-        plan.environment
-            .inputs
-            .iter()
-            .all(|(name, hash)| resolved.inputs.get(name) == Some(hash)),
+        plan.environment.inputs == resolved.inputs,
         "Repository inputs changed during provisioning"
     );
     for tool in resolved.missing.keys() {

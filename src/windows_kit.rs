@@ -19,6 +19,8 @@ pub(crate) struct Kit {
 
 impl Kit {
     pub(crate) fn detect(
+        msvc: &Requirement,
+        sdk: &Requirement,
         qt: Option<&Requirement>,
         existing: Option<&Path>,
         managed: Option<Identity>,
@@ -26,8 +28,8 @@ impl Kit {
         let mut kit = Self::default();
         let program_files = env::var_os("ProgramFiles(x86)").map(PathBuf::from);
         if let Some(program_files) = &program_files {
-            kit.msvc(program_files);
-            kit.sdk(program_files);
+            kit.msvc(program_files, msvc);
+            kit.sdk(program_files, sdk);
         }
         if let Some(qt) = qt {
             kit.qt(qt, existing, managed);
@@ -35,7 +37,7 @@ impl Kit {
         kit
     }
 
-    fn msvc(&mut self, program_files: &Path) {
+    fn msvc(&mut self, program_files: &Path, requirement: &Requirement) {
         let vswhere = program_files.join("Microsoft Visual Studio/Installer/vswhere.exe");
         let Ok(data) = capture(
             Command::new(&vswhere).args([
@@ -62,29 +64,39 @@ impl Kit {
             return;
         }
         let vc = vs.join("VC");
-        let Ok(version) =
+        let preferred =
             fs::read_to_string(vc.join("Auxiliary/Build/Microsoft.VCToolsVersion.default.txt"))
-        else {
-            return;
-        };
-        let version = version.trim();
-        if !valid_version(version) {
-            return;
+                .ok()
+                .map(|version| version.trim().to_owned());
+        let mut candidates = version_dirs(&vc.join("Tools/MSVC"));
+        candidates.reverse();
+        if let Some(index) = candidates
+            .iter()
+            .position(|(version, _)| Some(version) == preferred.as_ref())
+        {
+            candidates[..=index].rotate_right(1);
         }
-        let toolset = vc.join("Tools/MSVC").join(version);
+        for (version, toolset) in candidates {
+            if requirement.accepts(&version) && self.select_msvc(&vc, &toolset, &version) {
+                break;
+            }
+        }
+    }
+
+    fn select_msvc(&mut self, vc: &Path, toolset: &Path, version: &str) -> bool {
         let bin = toolset.join("bin/Hostx64/x64");
         let cl = bin.join("cl.exe");
         let link = bin.join("link.exe");
         if !toolset.join("include/vcruntime.h").is_file()
             || !toolset.join("lib/x64/libcmt.lib").is_file()
         {
-            return;
+            return false;
         }
         let (Some(cl), Some(link)) = (
             identity("msvc", &cl, version),
             identity("msvc-link", &link, version),
         ) else {
-            return;
+            return false;
         };
         self.tools.insert("msvc", cl);
         self.tools.insert("msvc-link", link);
@@ -95,11 +107,12 @@ impl Kit {
         self.append_path("INCLUDE", toolset.join("include"));
         self.append_path("LIB", toolset.join("lib/x64"));
         self.append_path("LIBPATH", toolset.join("lib/x64"));
-        self.set_path("VCINSTALLDIR", vc);
-        self.set_path("VCToolsInstallDir", toolset);
+        self.set_path("VCINSTALLDIR", vc.to_owned());
+        self.set_path("VCToolsInstallDir", toolset.to_owned());
+        true
     }
 
-    fn sdk(&mut self, program_files: &Path) {
+    fn sdk(&mut self, program_files: &Path, requirement: &Requirement) {
         let mut roots = Vec::new();
         if let Some(configured) = env::var_os("WindowsSdkDir")
             .map(PathBuf::from)
@@ -110,6 +123,9 @@ impl Kit {
         roots.push(program_files.join("Windows Kits/10"));
         for root in roots {
             for (version, include) in version_dirs(&root.join("Include")).into_iter().rev() {
+                if !requirement.accepts(&version) {
+                    continue;
+                }
                 let bin = root.join("bin").join(&version).join("x64");
                 let lib = root.join("Lib").join(&version);
                 if !include.join("um/Windows.h").is_file()

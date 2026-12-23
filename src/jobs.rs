@@ -57,6 +57,83 @@ struct Job {
     environment_fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pending: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace_review: Option<WorkspaceReview>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct WorkspaceReview {
+    inputs: BTreeMap<String, String>,
+    repository_id: Option<String>,
+    steps: Value,
+    tools: Value,
+    stores: [PathBuf; 3],
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    shared_packages: BTreeMap<String, Vec<provision::Package>>,
+    #[serde(default)]
+    workspace_fingerprint: String,
+}
+
+impl WorkspaceReview {
+    fn from_plan(registry: &Registry, plan: &Plan) -> Self {
+        Self {
+            inputs: plan.environment.inputs.clone(),
+            repository_id: plan.environment.repository_id.clone(),
+            steps: json!(plan.steps),
+            tools: json!(plan.environment.tools),
+            stores: registry.stores().map(std::path::Path::to_owned),
+            shared_packages: BTreeMap::new(),
+            workspace_fingerprint: String::new(),
+        }
+    }
+
+    fn check(&self, registry: &Registry, plan: &Plan) -> Result<()> {
+        let old = self.steps.as_array().context("Invalid reviewed steps")?;
+        let tools = self
+            .tools
+            .as_array()
+            .context("Invalid reviewed tool identities")?;
+        let current = Self::from_plan(registry, plan);
+        let steps = current.steps.as_array().context("Invalid current steps")?;
+        let current_tools = current
+            .tools
+            .as_array()
+            .context("Invalid current tool identities")?;
+        ensure!(
+            current.stores == self.stores
+                && current.inputs == self.inputs
+                && current.repository_id == self.repository_id
+                && tools.iter().all(|tool| current_tools.contains(tool))
+                && old.len() == steps.len()
+                && old.iter().zip(steps).all(|(before, after)| {
+                    before == after
+                        || after["disposition"] == "reuse"
+                            && before["tool"] == after["tool"]
+                            && before["requirement"] == after["requirement"]
+                            && (before["package"].is_null()
+                                || self.reuses_reviewed_package(plan, before, after))
+                }),
+            "Workspace requirements or selected tools changed. Review a fresh preview."
+        );
+        Ok(())
+    }
+
+    fn reuses_reviewed_package(&self, plan: &Plan, before: &Value, after: &Value) -> bool {
+        let selected = serde_json::from_value::<provision::Package>(before["package"].clone()).ok();
+        plan.environment.tools.iter().any(|tool| {
+            after["tool"] == tool.tool
+                && self
+                    .shared_packages
+                    .get(&tool.tool)
+                    .into_iter()
+                    .flatten()
+                    .chain(selected.iter())
+                    .any(|package| {
+                        package
+                            .matches_workspace_identity(tool, self.inputs.get("package-lock.json"))
+                    })
+        })
+    }
 }
 
 struct State {
@@ -188,7 +265,13 @@ impl Manager {
                 repositories,
                 preview,
                 offline,
-            } => workspace_report(&self.registry()?, &root, &repositories, preview, offline),
+            } => Ok(workspace_report(&self.registry()?, &root, &repositories, preview, offline)?.0),
+            Action::WorkspaceSubmit {
+                root,
+                repositories,
+                preview,
+                offline,
+            } => self.submit_workspace(&root, &repositories, &preview, offline),
             Action::Inventory { repository: None } => {
                 Ok(serde_json::to_value(self.registry()?.inventory())?)
             }
@@ -351,16 +434,30 @@ impl Manager {
             state.jobs.values().filter(|job| job.phase.active()).count() < 16,
             "Job queue is full"
         );
+        let job = self.enqueue(&mut state, profile, &plan, allow_installer, None)?;
+        drop(state);
+        self.start_worker();
+        Ok(json!(job))
+    }
+
+    fn enqueue(
+        &self,
+        state: &mut State,
+        profile: Profile,
+        plan: &Plan,
+        allow_installer: bool,
+        workspace_review: Option<WorkspaceReview>,
+    ) -> Result<Job> {
         let id = state.jobs.last_key_value().map_or(1, |(id, _)| id + 1);
         let mut job = Job {
             id,
             profile: Profile {
-                repository: plan.environment.repository,
+                repository: plan.environment.repository.clone(),
                 ..profile
             },
-            operation,
-            preview,
-            offline,
+            operation: plan.operation,
+            preview: plan.fingerprint.clone(),
+            offline: plan.offline,
             allow_installer,
             phase: Phase::Queued,
             created_at_ms: now(),
@@ -370,12 +467,106 @@ impl Manager {
             error: None,
             environment_fingerprint: None,
             pending: BTreeMap::new(),
+            workspace_review,
         };
-        self.replace(&mut state, &mut job)?;
-        drop(state);
+        self.replace(state, &mut job)?;
+        Ok(job)
+    }
+
+    fn start_worker(self: &Arc<Self>) {
         let manager = Arc::clone(self);
         std::thread::spawn(move || manager.drain());
-        Ok(json!(job))
+    }
+
+    fn submit_workspace(
+        self: &Arc<Self>,
+        root: &std::path::Path,
+        repositories: &[PathBuf],
+        expected: &str,
+        offline: bool,
+    ) -> Result<Value> {
+        let registry = self.registry()?;
+        let (mut report, mut plans) =
+            workspace_report(&registry, root, repositories, true, offline)?;
+        ensure!(
+            report["fingerprint"] == expected,
+            "Workspace preview changed. Review a fresh preview."
+        );
+        let mut state = self.state.lock().unwrap();
+        ensure!(!state.stop, "Service is stopping");
+        ensure!(
+            state.jobs.values().filter(|job| job.phase.active()).count() + plans.len() <= 512,
+            "Workspace job queue is full"
+        );
+        let mut packages = BTreeMap::<_, BTreeMap<_, _>>::new();
+        for step in plans.iter().flat_map(|(_, plan)| &plan.steps) {
+            if let Some(package) = &step.package
+                && package.workspace_shareable()
+            {
+                packages
+                    .entry(step.tool.clone())
+                    .or_default()
+                    .entry(package.version.clone())
+                    .or_insert_with(|| package.clone());
+            }
+        }
+        // Apply exact pins first so later compatible jobs can reuse their packages.
+        plans.sort_by_key(|(_, plan)| {
+            (
+                plan.steps.iter().any(|step| step.package.is_some()),
+                std::cmp::Reverse(
+                    plan.steps
+                        .iter()
+                        .filter(|step| step.package.is_some() && step.requirement.exact.is_some())
+                        .count(),
+                ),
+            )
+        });
+        let mut jobs = Vec::new();
+        for (profile, plan) in plans {
+            let repository = profile.repository.clone();
+            let existing = state.jobs.values().find(|job| {
+                job.phase.active()
+                    && job
+                        .workspace_review
+                        .as_ref()
+                        .is_some_and(|review| review.workspace_fingerprint == expected)
+                    && job.profile.repository == repository
+                    && job.preview == plan.fingerprint
+            });
+            if let Some(job) = existing {
+                jobs.push(json!({"repository": repository, "id": job.id, "phase": job.phase}));
+                continue;
+            }
+            let mut review = WorkspaceReview::from_plan(&registry, &plan);
+            review.workspace_fingerprint = expected.to_owned();
+            for step in &plan.steps {
+                if let Some(candidates) = packages.get(&step.tool) {
+                    let compatible: Vec<_> = candidates
+                        .values()
+                        .filter(|package| step.requirement.accepts(&package.version))
+                        .cloned()
+                        .collect();
+                    if !compatible.is_empty() {
+                        review.shared_packages.insert(step.tool.clone(), compatible);
+                    }
+                }
+            }
+            match self.enqueue(&mut state, profile, &plan, false, Some(review)) {
+                Ok(job) => {
+                    jobs.push(json!({"repository": repository, "id": job.id, "phase": job.phase}))
+                }
+                Err(error) => {
+                    jobs.push(json!({"repository": repository, "error": format!("{error:#}")}))
+                }
+            }
+        }
+        drop(state);
+        if jobs.iter().any(|job| job["id"].is_u64()) {
+            self.start_worker();
+        }
+        report["jobs"] = json!(jobs);
+        Ok(report)
     }
 
     fn replace(&self, state: &mut State, job: &mut Job) -> Result<()> {
@@ -475,13 +666,27 @@ impl Manager {
 
     fn run(&self, job: &Job, stop: &AtomicBool) -> Result<(Environment, BTreeMap<String, String>)> {
         let registry = self.registry()?;
+        if job.workspace_review.is_some() {
+            ensure!(
+                job.profile.repository.canonicalize()? == job.profile.repository,
+                "Workspace checkout moved or redirects. Review a fresh preview."
+            );
+        }
         let _install_lock = if job.operation == Operation::Verify {
             None
         } else {
             Some(registry.lock_managed()?)
         };
         let plan = provision::preview(&registry, &job.profile, job.operation, job.offline)?;
-        check_plan(&plan, &job.preview)?;
+        if let Some(review) = &job.workspace_review {
+            ensure!(
+                plan.environment.repository == job.profile.repository,
+                "Workspace checkout moved or redirects. Review a fresh preview."
+            );
+            review.check(&registry, &plan)?;
+        } else {
+            check_plan(&plan, &job.preview)?;
+        }
         let mut log = OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -524,7 +729,7 @@ pub fn preview_request(request: crate::protocol::Request) -> crate::protocol::Re
                 repositories,
                 preview,
                 offline,
-            } => workspace_report(&registry, &root, &repositories, preview, offline),
+            } => Ok(workspace_report(&registry, &root, &repositories, preview, offline)?.0),
             Action::Preview {
                 profile,
                 operation,
@@ -549,9 +754,12 @@ fn workspace_report(
     repositories: &[PathBuf],
     preview: bool,
     offline: bool,
-) -> Result<Value> {
-    let entries: Vec<_> = registry
-        .workspace(root, repositories)?
+) -> Result<(Value, Vec<(Profile, Plan)>)> {
+    let discovery = registry.workspace(root, repositories)?;
+    let mut plans = Vec::new();
+    let mut groups = BTreeMap::<String, Value>::new();
+    let entries: Vec<_> = discovery
+        .repositories
         .into_iter()
         .map(|(repository, id)| {
             let mut entry = json!({"repository": repository, "repository_id": id});
@@ -571,15 +779,74 @@ fn workspace_report(
                     additional_tools: tools,
                 };
                 match provision::preview(registry, &profile, Operation::Setup, offline) {
-                    Ok(plan) => entry["preview"] = json!(plan),
+                    Ok(plan) => {
+                        if plan.environment.repository_id.as_deref() != Some(&id) {
+                            entry["error"] = "Repository identity changed during discovery".into();
+                            return entry;
+                        }
+                        entry["ready"] = plan.environment.missing.is_empty().into();
+                        for step in &plan.steps {
+                            let installed = plan
+                                .environment
+                                .tools
+                                .iter()
+                                .find(|tool| tool.tool == step.tool);
+                            let version = step
+                                .package
+                                .as_ref()
+                                .map(|package| package.version.as_str())
+                                .or_else(|| installed.map(|tool| tool.version.as_str()));
+                            let Some(version) = version else {
+                                continue;
+                            };
+                            let lockfile = Registry::web_package(&step.tool)
+                                .and_then(|_| plan.environment.inputs.get("package-lock.json"));
+                            let key =
+                                json!([step.tool, version, step.package, installed, lockfile])
+                                    .to_string();
+                            let group = groups.entry(key).or_insert_with(|| json!({
+                                "tool": step.tool, "version": version, "action": step.disposition,
+                                "package_lock_sha256": lockfile, "repositories": []
+                            }));
+                            group["repositories"]
+                                .as_array_mut()
+                                .unwrap()
+                                .push(json!(profile.repository));
+                        }
+                        entry["preview"] = json!(plan);
+                        plans.push((profile, plan));
+                    }
                     Err(error) => entry["error"] = format!("{error:#}").into(),
                 }
             }
             entry
         })
         .collect();
-    let fingerprint = crate::store::digest(&serde_json::to_vec(&entries)?);
-    Ok(json!({"repositories": entries, "fingerprint": fingerprint}))
+    let discovery_blocked = discovery
+        .skipped
+        .values()
+        .any(|diagnostic| diagnostic.blocked);
+    let skipped: Vec<_> = discovery
+        .skipped
+        .into_iter()
+        .map(|(repository, issue)| json!({"repository": repository, "reason": issue.reason, "blocked": issue.blocked}))
+        .collect();
+    let fingerprint = crate::store::digest(&serde_json::to_vec(&(
+        root.canonicalize()?,
+        repositories,
+        offline,
+        &entries,
+        &skipped,
+    ))?);
+    let ready = preview
+        && !entries.is_empty()
+        && entries.iter().all(|entry| entry["ready"] == true)
+        && !discovery_blocked;
+    Ok((
+        json!({"repositories": entries, "fingerprint": fingerprint, "skipped": skipped,
+        "tool_groups": groups.into_values().collect::<Vec<_>>(), "ready": ready}),
+        plans,
+    ))
 }
 
 fn check_plan(plan: &Plan, expected: &str) -> Result<()> {

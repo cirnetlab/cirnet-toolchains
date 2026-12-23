@@ -48,6 +48,14 @@ pub enum Action {
         #[serde(default)]
         offline: bool,
     },
+    WorkspaceSubmit {
+        root: PathBuf,
+        #[serde(default)]
+        repositories: Vec<PathBuf>,
+        preview: String,
+        #[serde(default)]
+        offline: bool,
+    },
     Resolve {
         repository: PathBuf,
         #[serde(default)]

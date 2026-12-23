@@ -24,11 +24,23 @@ Provide an independently reviewed release executable with `-Prebuilt`, `-Prebuil
 
 ```powershell
 .\Setup.ps1 -Prebuilt $reviewedExe -PrebuiltSha256 $reviewedHash
-.\Setup.ps1 -Workspace -WorkspaceRoot E:\ALL_PROJECTS\LUAN_VAN_TOT_NGHIEP\REPO -PreviewOnly
-.\Setup.ps1 -Workspace -WorkspaceRoot E:\ALL_PROJECTS\LUAN_VAN_TOT_NGHIEP\REPO
+$workspace = 'E:\ALL_PROJECTS\LUAN_VAN_TOT_NGHIEP\REPO'
+$preview = .\Setup.ps1 -Workspace -WorkspaceRoot $workspace -PreviewOnly
+$preview
+.\Setup.ps1 -Workspace -WorkspaceRoot $workspace -PreviewId $preview.fingerprint
 ```
 
-Initialize from a client built from this checkout before previewing. Preview uses the saved compatible client and configured storage without starting or replacing the service, installing Git or changing saved settings. If Git is unavailable, explicitly provision it for a local directory using `Setup.ps1 -Repository <directory> -AdditionalTool git`, or configure an existing Git executable. Add `-Repository` with local checkout paths or folder names to limit discovery. Setup inspects each checkout's local CIRNETLAB Git origin and plans one job per repository. Compatible tools are reused and conflicting pins can coexist. `-Offline` uses verified cached packages and installed kits. On a reset machine, run Setup with `-TestingRoot` pointing to the retained `tools-environment`, and select a new `-DevelopmentRoot` if needed. The default development store is `%LOCALAPPDATA%\CIRNETLAB\DevelopmentTools`. The testing store prefers the adjacent `tools-environment`. Each store keeps packages and receipts in its own `.cirnet-toolchains` directory alongside any legacy installations. Service state stays in `%LOCALAPPDATA%\CIRNETLAB\Toolchains` by default.
+Discovery verifies local Git origins and worktree boundaries, supports renamed and linked worktrees, and reports skipped checkouts. Preview reads metadata without executing project scripts. Review each repository's requirements, blockers and grouped tool versions before running setup with the same selection and offline mode. The service rejects a stale fingerprint and queues a durable job for each valid repository. Compatible jobs reuse verified installs. Separate version pins and npm lockfiles keep their own selections.
+
+Add `cirnet-toolchain.json` to declare additional catalog requirements. Schema 1 accepts a `tools` object with numeric `exact` and `minimum` constraints. Explicit constraints narrow native requirements. Conflicting pins, unknown tools and unsupported package managers require correction. An empty `tools` object permits a checkout with no inferred requirements.
+
+```json
+{"schema":1,"tools":{"cmake":{"minimum":"3.30"},"node":{"exact":"26.12.1"},"git":{}}}
+```
+
+Use `cnl tools job`, `logs`, `cancel` and `recover` with the returned job IDs. Installers and licenses that require approval remain pending for a separate reviewed submission. Protocol version 1 also exposes `workspace_submit`. It takes the same root, repositories and offline setting as `workspace` and the reviewed fingerprint in `preview`.
+
+Initialize a compatible client first. Preview uses the saved client and storage without starting the service or writing settings. If Git is missing, run `Setup.ps1 -Repository <directory> -AdditionalTool git` separately or configure an existing Git executable. Add `-Repository` to limit discovery and pass `-Offline` to both commands to use verified cached assets. Configure `-TestingRoot` during initialization to reuse a retained `tools-environment`. Use `-DevelopmentRoot` to select a different development store.
 
 | Tier | Management |
 | --- | --- |

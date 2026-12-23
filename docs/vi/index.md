@@ -24,11 +24,23 @@ Truyền bản dựng sẵn đã rà soát độc lập bằng `-Prebuilt`, `-Pr
 
 ```powershell
 .\Setup.ps1 -Prebuilt $reviewedExe -PrebuiltSha256 $reviewedHash
-.\Setup.ps1 -Workspace -WorkspaceRoot E:\ALL_PROJECTS\LUAN_VAN_TOT_NGHIEP\REPO -PreviewOnly
-.\Setup.ps1 -Workspace -WorkspaceRoot E:\ALL_PROJECTS\LUAN_VAN_TOT_NGHIEP\REPO
+$workspace = 'E:\ALL_PROJECTS\LUAN_VAN_TOT_NGHIEP\REPO'
+$preview = .\Setup.ps1 -Workspace -WorkspaceRoot $workspace -PreviewOnly
+$preview
+.\Setup.ps1 -Workspace -WorkspaceRoot $workspace -PreviewId $preview.fingerprint
 ```
 
-Khởi tạo bằng client được build từ checkout này trước khi xem trước. Bản xem trước đọc client tương thích và cấu hình đã lưu, không khởi chạy hay thay thế dịch vụ, cài Git hoặc sửa cấu hình. Nếu thiếu Git, chủ động cấp phát cho một thư mục cục bộ bằng `Setup.ps1 -Repository <directory> -AdditionalTool git` hoặc cấu hình tệp Git đã cài. Thêm `-Repository` kèm đường dẫn hoặc tên thư mục checkout để giới hạn phạm vi. Setup kiểm tra Git origin CIRNETLAB cục bộ và lập một tác vụ cho từng kho. Các công cụ tương thích được tái sử dụng và các phiên bản ghim khác nhau có thể cùng tồn tại. `-Offline` dùng gói đã xác minh trong cache và các bộ công cụ đã cài. Sau khi reset hệ điều hành, chạy Setup với `-TestingRoot` trỏ đến `tools-environment` còn giữ lại, và chọn `-DevelopmentRoot` mới nếu cần. Kho phát triển mặc định là `%LOCALAPPDATA%\CIRNETLAB\DevelopmentTools`. Kho kiểm thử ưu tiên `tools-environment` cạnh nhóm checkout. Mỗi kho giữ gói và biên nhận trong thư mục `.cirnet-toolchains` riêng, bên cạnh các bản cài cũ. Trạng thái dịch vụ mặc định nằm ở `%LOCALAPPDATA%\CIRNETLAB\Toolchains`.
+Bước khám phá xác minh Git origin cục bộ và ranh giới worktree, nhận diện checkout đổi tên và worktree liên kết, rồi báo lý do bỏ qua checkout. Bản xem trước đọc metadata mà không chạy script dự án. Rà soát yêu cầu, trở ngại của từng repo và các phiên bản đã được nhóm trước khi chạy Setup với cùng lựa chọn và chế độ ngoại tuyến. Dịch vụ từ chối fingerprint đã cũ và lưu một tác vụ cho mỗi repo hợp lệ. Tác vụ có yêu cầu tương thích dùng lại bản cài đã xác minh. Phiên bản ghim và npm lockfile khác nhau giữ lựa chọn riêng.
+
+Thêm `cirnet-toolchain.json` để khai báo yêu cầu bổ sung từ danh mục. Schema 1 nhận bảng `tools` với các ràng buộc số `exact` và `minimum`. Ràng buộc khai báo thu hẹp yêu cầu native. Cần sửa khi phiên bản ghim xung đột, công cụ không có trong danh mục hoặc trình quản lý gói chưa được hỗ trợ. Bảng `tools` rỗng xác nhận checkout không cần công cụ khi không suy ra yêu cầu nào.
+
+```json
+{"schema":1,"tools":{"cmake":{"minimum":"3.30"},"node":{"exact":"26.12.1"},"git":{}}}
+```
+
+Dùng `cnl tools job`, `logs`, `cancel` và `recover` với mã tác vụ trả về. Bước cài và giấy phép cần phê duyệt vẫn chờ được rà soát và gửi riêng. Giao thức phiên bản 1 có thêm `workspace_submit`, nhận cùng root, danh sách repo và chế độ ngoại tuyến như `workspace`, cùng fingerprint đã duyệt trong trường `preview`.
+
+Khởi tạo client tương thích trước. Bản xem trước dùng client và kho đã lưu mà không khởi chạy dịch vụ hay ghi cấu hình. Nếu thiếu Git, chạy riêng `Setup.ps1 -Repository <directory> -AdditionalTool git` hoặc cấu hình tệp Git đã cài. Thêm `-Repository` để giới hạn phạm vi và dùng `-Offline` ở cả hai lệnh để dùng tài nguyên cache đã xác minh. Đặt `-TestingRoot` khi khởi tạo để dùng lại `tools-environment` đã giữ. Dùng `-DevelopmentRoot` để chọn kho phát triển khác.
 
 | Nhóm | Cách quản lý |
 | --- | --- |

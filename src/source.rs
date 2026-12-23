@@ -96,11 +96,20 @@ impl<'a> Source<'a> {
             ensure!(data.len() == *size, "Git blob size changed for {name}");
             data
         } else {
-            let file = match fs::File::open(self.root.join(name)) {
-                Ok(file) => file,
+            let path = match self.root.join(name).canonicalize() {
+                Ok(path) => path,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
                 Err(error) => return Err(error.into()),
             };
+            ensure!(
+                path.starts_with(self.root.canonicalize()?),
+                "Repository input escapes checkout: {name}"
+            );
+            let file = fs::File::open(path)?;
+            ensure!(
+                file.metadata()?.is_file(),
+                "Repository input is not a file: {name}"
+            );
             let mut result = Vec::new();
             file.take((MAX_INPUT + 1) as u64).read_to_end(&mut result)?;
             ensure!(
@@ -119,6 +128,20 @@ impl Commit {
     fn command(&self, root: &Path) -> Command {
         git_command(&self.git, root)
     }
+}
+
+pub(crate) fn verify_worktree(git: &Path, root: &Path) -> Result<()> {
+    let output = capture(
+        git_command(git, root).args(["rev-parse", "--show-toplevel"]),
+        32 * 1024,
+    )
+    .context("Git metadata does not identify a worktree")?;
+    let reported = Path::new(std::str::from_utf8(&output)?.trim_end_matches(['\r', '\n']));
+    ensure!(
+        reported.is_absolute() && reported.canonicalize()? == root,
+        "Git metadata points to a different worktree"
+    );
+    Ok(())
 }
 
 pub(crate) fn working_head(git: &Path, root: &Path) -> Result<Option<String>> {

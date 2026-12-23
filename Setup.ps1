@@ -9,6 +9,7 @@ param(
     [switch]$Workspace,
     [string]$WorkspaceRoot = (Split-Path -Parent $PSScriptRoot),
     [switch]$PreviewOnly,
+    [ValidatePattern('^[a-f0-9]{64}$')][string]$PreviewId,
     [ValidatePattern('^[a-f0-9]{40}$')][string]$SourceRevision,
     [switch]$AddToUserPath,
     [string[]]$Repository,
@@ -38,13 +39,19 @@ foreach ($path in @($Root, $ExistingRoot, $ManagedRoot, $DevelopmentRoot, $Testi
 }
 $Root = [IO.Path]::GetFullPath($Root)
 $initialized = [IO.File]::Exists((Join-Path $Root 'client.json'))
-if ($PreviewOnly -and ($Prebuilt -or $BuildFromSource -or $StartService -or $ExistingRoot -or $ManagedRoot -or $DevelopmentRoot -or $TestingRoot -or $Rustup)) {
-    throw 'Preview uses existing client and storage settings. Run Setup.ps1 separately to initialize or change them.'
+$useSavedClient = $PreviewOnly -or $Workspace
+if ($useSavedClient -and ($Prebuilt -or $BuildFromSource -or $StartService -or $ExistingRoot -or $ManagedRoot -or $DevelopmentRoot -or $TestingRoot -or $Rustup)) {
+    throw 'Workspace operations and preview use existing client and storage settings. Run Setup.ps1 separately to initialize or change them.'
 }
-if (!$initialized -and ($PreviewOnly -or (($Workspace -or $Repository) -and !$Prebuilt -and !$BuildFromSource))) {
+if ($Workspace -and !$PreviewOnly -and !$PreviewId) {
+    throw 'Review Setup.ps1 -Workspace -PreviewOnly first, then supply its fingerprint with -PreviewId.'
+}
+if ($PreviewId -and (!$Workspace -or $PreviewOnly)) { throw 'Use -PreviewId with workspace execution only.' }
+if ($Workspace -and $AdditionalTool) { throw 'Declare workspace tools in the repository toolchain manifest or use -AdditionalTool with a single repository.' }
+if (!$initialized -and ($useSavedClient -or ($Repository -and !$Prebuilt -and !$BuildFromSource))) {
     throw 'Initialize Toolchains explicitly with Setup.ps1 before selecting a workspace or repository.'
 }
-if (!$ExistingRoot -and !$PreviewOnly) {
+if (!$ExistingRoot -and !$useSavedClient) {
     $ExistingRoot = $env:CIRNET_TOOLCHAINS_EXISTING_ROOT
     for ($directory = Split-Path -Parent $PSScriptRoot; !$ExistingRoot -and $directory; $directory = Split-Path -Parent $directory) {
         $adjacent = Join-Path $directory 'tools-environment'
@@ -54,7 +61,7 @@ if (!$ExistingRoot -and !$PreviewOnly) {
     if ($ExistingRoot -and $ExistingRoot -notmatch '^[A-Za-z]:[\\/]') { throw 'Use an absolute local existing tool directory.' }
 }
 $lock = $null
-if (!$PreviewOnly) {
+if (!$useSavedClient) {
     $null = [IO.Directory]::CreateDirectory($Root)
     $lock = [IO.File]::Open((Join-Path $Root 'bootstrap.lock'), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
 }
@@ -226,6 +233,10 @@ function Update-ToolchainsJson([string]$Path, $Value) {
 
 function Submit-SetupPlan([hashtable]$Profile, $Plan) {
     $job = Invoke-ToolchainsRequest @{ action='submit'; profile=$Profile; operation='setup'; offline=[bool]$Offline; preview=$Plan.fingerprint }
+    Wait-SetupJob $job
+}
+
+function Wait-SetupJob($job) {
     $deadline = [DateTime]::UtcNow.AddMinutes(45)
     do {
         if ([DateTime]::UtcNow -gt $deadline) { throw "Toolchains setup job $($job.id) is still running. Use cnl tools job to reconnect." }
@@ -264,7 +275,7 @@ try {
         Assert-Hash $source $sha256
         $sourceKind = $selected.kind
     } else {
-        if ($PreviewOnly) { throw 'Initialize a compatible Toolchains client with Setup.ps1 before previewing.' }
+        if ($useSavedClient) { throw 'Initialize a compatible Toolchains client with Setup.ps1 before using workspace setup or preview.' }
         $sourceKind = 'source'
         $rustHome = Join-Path $Root 'bootstrap/rustup'
         $cargoHome = Join-Path $Root 'bootstrap/cargo'
@@ -330,12 +341,28 @@ try {
     }
 
     $identity = Get-ClientIdentity $source $sha256
-    if ($PreviewOnly) {
+    if ($useSavedClient) {
         $exe = $source
         $env:CIRNET_TOOLCHAINS_ROOT = $Root
         if ($Workspace) {
             $scope = (Resolve-Path -LiteralPath $WorkspaceRoot).ProviderPath
-            Invoke-ToolchainsRequest @{action='workspace';root=$scope;repositories=@($Repository | Where-Object { $_ });preview=$true;offline=[bool]$Offline} -ReadOnly
+            $request = @{root=$scope;repositories=@($Repository | Where-Object { $_ });offline=[bool]$Offline}
+            if ($PreviewOnly) {
+                Invoke-ToolchainsRequest ($request + @{action='workspace';preview=$true}) -ReadOnly
+            } else {
+                $submission = Invoke-ToolchainsRequest ($request + @{action='workspace_submit';preview=$PreviewId})
+                $jobs = @(foreach ($job in $submission.jobs) {
+                    if (!$job.id) { $job; continue }
+                    try { Wait-SetupJob $job }
+                    catch { [pscustomobject]@{id=$job.id; repository=$job.repository; error=$_.Exception.Message} }
+                })
+                $submission.jobs = $jobs
+                $submission.ready = ($jobs.Count -gt 0 -and
+                    @($submission.repositories | Where-Object error).Count -eq 0 -and
+                    @($submission.skipped | Where-Object blocked).Count -eq 0 -and
+                    @($jobs | Where-Object { $_.phase -ne 'succeeded' }).Count -eq 0)
+                $submission
+            }
         } else {
             foreach ($checkout in $Repository) {
                 $profile = @{repository=(Resolve-Path -LiteralPath $checkout).ProviderPath}
@@ -379,7 +406,7 @@ try {
         Get-Content -Raw -LiteralPath $config | ConvertFrom-Json
     } else { [pscustomobject]@{} }
     $defaultRoot = Join-Path $env:LOCALAPPDATA 'CIRNETLAB/Toolchains'
-    $tiered = $Workspace -or $DevelopmentRoot -or $TestingRoot -or $settings.testing_root -or
+    $tiered = $DevelopmentRoot -or $TestingRoot -or $settings.testing_root -or
         ($Root -ieq $defaultRoot -and !$ManagedRoot -and !$settings.managed_root)
     if ($tiered) {
         if (!$TestingRoot) {
@@ -442,23 +469,12 @@ try {
     if ($ManagedRoot) { $env:CIRNET_TOOLCHAINS_MANAGED_ROOT = $ManagedRoot }
     $service = $null
     $results = @()
-    $workspaceTools = @{}
-    if ($StartService -or $Repository -or $Workspace) { $service = Invoke-ToolchainsRequest @{action='status'} }
-    if ($Workspace) {
-        $WorkspaceRoot = (Resolve-Path -LiteralPath $WorkspaceRoot).ProviderPath
-        $selection = Invoke-ToolchainsRequest @{action='workspace';root=$WorkspaceRoot;repositories=@($Repository | Where-Object { $_ })}
-        $Repository = @(foreach ($entry in $selection.repositories) {
-            $checkout = $entry.repository -replace '^\\\\\?\\', ''
-            if ($entry.error) { $results += [pscustomobject]@{repository=$checkout;error=$entry.error;ready=$false}; continue }
-            $workspaceTools[$checkout] = $entry.additional_tools
-            $checkout
-        })
-    }
+    if ($StartService -or $Repository) { $service = Invoke-ToolchainsRequest @{action='status'} }
     foreach ($checkout in $Repository) {
         try {
             $path = (Resolve-Path -LiteralPath $checkout).ProviderPath
             $profile = @{repository=$path}
-            $tools = @(@($AdditionalTool) + @($workspaceTools[$checkout]) | Where-Object { $_ } | Sort-Object -Unique)
+            $tools = @($AdditionalTool | Where-Object { $_ } | Sort-Object -Unique)
             if ($tools.Count) { $profile.additional_tools = $tools }
             $preview = @{action='preview'; profile=$profile; operation='setup'; offline=[bool]$Offline}
             $plan = Invoke-ToolchainsRequest $preview
@@ -489,7 +505,7 @@ try {
             }
             $results += [pscustomobject]@{ repository=$path; preview=$plan; job=$job; ownerActions=$owners; ready=($job.phase -eq 'succeeded') }
         } catch {
-            if (!$Workspace -and $Repository.Count -eq 1) { throw }
+            if ($Repository.Count -eq 1) { throw }
             $results += [pscustomobject]@{ repository=$checkout; error=$_.Exception.Message; ready=$false }
         }
     }

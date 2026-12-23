@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Review grouped workspace requirements and queue durable repository jobs with a matching workspace fingerprint.
+- Read declarative repository tool constraints, report discovery diagnostics and keep SDK and package selections compatible with each checkout.
+
 - Bind bootstrap client selection to source bytes and protocol capabilities, and use read-only workspace and repository previews.
 - Repair damaged npm and Chromium assets through verified generations while retaining previous installations and enforcing offline limits.
 
