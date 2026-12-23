@@ -1408,6 +1408,7 @@ impl Registry {
     fn asset_files(
         root: &Path,
         directory: &Path,
+        runtime_log: Option<&Path>,
         entries: &mut BTreeMap<PathBuf, String>,
     ) -> Result<()> {
         for entry in fs::read_dir(directory)? {
@@ -1419,9 +1420,12 @@ impl Registry {
                 "managed asset redirects outside its generation"
             );
             if kind.is_dir() {
-                Self::asset_files(root, &path, entries)?;
+                Self::asset_files(root, &path, runtime_log, entries)?;
             } else {
                 ensure!(kind.is_file(), "managed assets must be ordinary files");
+                if runtime_log == Some(path.as_path()) {
+                    continue;
+                }
                 ensure!(
                     entries.len() < 32_768,
                     "Too many files in managed asset generation"
@@ -1434,7 +1438,7 @@ impl Registry {
 
     pub(crate) fn web_tree(root: &Path) -> Result<String> {
         let mut entries = BTreeMap::new();
-        Self::asset_files(root, &root.join("node_modules"), &mut entries)?;
+        Self::asset_files(root, &root.join("node_modules"), None, &mut entries)?;
         Ok(digest(&serde_json::to_vec(&entries)?))
     }
 
@@ -1464,6 +1468,27 @@ impl Registry {
         self.testing.join("b")
     }
 
+    pub(crate) fn browser_paths_fit(
+        files: &BTreeMap<PathBuf, String>,
+        staged: &Path,
+        installed: &Path,
+    ) -> bool {
+        !cfg!(windows)
+            || files
+                .keys()
+                .filter_map(|path| path.strip_prefix(staged).ok())
+                .filter(|path| {
+                    path.extension().is_some_and(|extension| extension == "exe")
+                        || path.file_name().is_some_and(|name| name == "icudtl.dat")
+                })
+                .all(|path| {
+                    crate::store::display_path(&installed.join(path))
+                        .encode_utf16()
+                        .count()
+                        < 260
+                })
+    }
+
     pub(crate) fn verified_browser(
         &self,
         generation: &Path,
@@ -1471,7 +1496,7 @@ impl Registry {
     ) -> Option<(PathBuf, BTreeMap<PathBuf, String>)> {
         let selected = read_json::<String>(&generation.join("browser-generation.json")).ok()?;
         let root = if let Some(name) = selected {
-            if !name.starts_with("install-")
+            if !(name.starts_with("g-") || name.starts_with("install-"))
                 || !safe_relative(Path::new(&name))
                 || Path::new(&name).components().count() != 1
             {
@@ -1485,6 +1510,9 @@ impl Registry {
             return None;
         }
         let actual = Self::browser_files(modules, &root)?;
+        if !Self::browser_paths_fit(&actual, &root, &root) {
+            return None;
+        }
         let recorded =
             read_json::<BTreeMap<PathBuf, String>>(&generation.join("browser-proof.json"))
                 .ok()??;
@@ -1543,7 +1571,9 @@ impl Registry {
                 return None;
             }
             let mut files = BTreeMap::new();
-            Self::asset_files(root, &directory, &mut files).ok()?;
+            // Chromium can write this diagnostic beside its executable at runtime.
+            let runtime_log = path.with_file_name("debug.log");
+            Self::asset_files(root, &directory, Some(&runtime_log), &mut files).ok()?;
             proof.extend(
                 files
                     .into_iter()

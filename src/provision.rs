@@ -1103,10 +1103,20 @@ fn provision_browser(
         .arg(modules.join("playwright/cli.js"))
         .args(["install", "chromium"]);
     run(&command, stop, Duration::from_secs(300), log)?;
-    Registry::browser_files(modules, stage.path())
+    let files = Registry::browser_files(modules, stage.path())
         .context("Chromium and headless shell were not installed")?;
+    let token = stage
+        .path()
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("s-"))
+        .context("Invalid browser staging directory")?;
+    let destination = root.join(format!("g-{token}"));
+    ensure!(
+        Registry::browser_paths_fit(&files, stage.path(), &destination),
+        "Chromium paths exceed the Windows runtime limit. Choose a shorter TestingRoot and retry."
+    );
     checkpoint(stop)?;
-    let destination = root.join(generation_name(&stage)?);
     fs::rename(stage.path(), &destination).context("Publish verified browser generation")?;
     Ok(destination)
 }
