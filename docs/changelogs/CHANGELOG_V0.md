@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Identify an authenticated background service by executable hash and replace a different build only after its job queue is idle.
+- Bind provisioning and recovery to the selected revision, workload and auxiliary tools. Report owner prerequisites with a partial environment lock after completing independent steps.
+
 - Provision repository tools from Setup.ps1 and reuse verified client and storage selections.
 - Resolve repository profiles from canonical metadata, order installs by dependency, and verify managed npm entry point and package identities.
 

@@ -1,9 +1,13 @@
 use std::{
     env,
-    ffi::c_void,
+    ffi::{OsString, c_void},
     fs::OpenOptions,
     io,
-    os::windows::{ffi::OsStrExt, io::AsRawHandle},
+    os::windows::{
+        ffi::{OsStrExt, OsStringExt},
+        io::AsRawHandle,
+    },
+    path::PathBuf,
     ptr::{null, null_mut},
     sync::Arc,
     time::Duration,
@@ -33,15 +37,15 @@ use windows_sys::Win32::{
         Threading::{
             CREATE_NEW_PROCESS_GROUP, CreateProcessW, DETACHED_PROCESS, GetCurrentProcess,
             OpenProcess, OpenProcessToken, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
-            STARTUPINFOW,
+            QueryFullProcessImageNameW, STARTUPINFOW,
         },
     },
 };
 
 use crate::{
     jobs::Manager,
-    protocol::{MAX_FRAME, Reply, Request, VERSION},
-    store::{Root, digest},
+    protocol::{Action, MAX_FRAME, Reply, Request, VERSION},
+    store::{Root, digest, file_digest},
 };
 
 const CONNECT_LIMIT: Duration = Duration::from_secs(5);
@@ -215,7 +219,7 @@ fn listener(name: &str, sid: &str, integrity: u32, first: bool) -> Result<NamedP
     })
 }
 
-fn verify_peer(client: &NamedPipeClient, sid: &str) -> Result<()> {
+fn peer_executable(client: &NamedPipeClient, sid: &str) -> Result<PathBuf> {
     let mut pid = 0;
     // SAFETY: The pipe handle is live and pid points to a u32 output.
     ensure!(
@@ -227,7 +231,14 @@ fn verify_peer(client: &NamedPipeClient, sid: &str) -> Result<()> {
         !process.0.is_null() && user_sid(process.0)? == sid,
         "Toolchains pipe belongs to another Windows user"
     );
-    Ok(())
+    let mut name = vec![0u16; 32768];
+    let mut len = name.len() as u32;
+    // SAFETY: The process handle and writable UTF-16 buffer remain valid for the call.
+    ensure!(
+        unsafe { QueryFullProcessImageNameW(process.0, 0, name.as_mut_ptr(), &mut len) } != 0,
+        "Cannot identify the Toolchains service executable"
+    );
+    Ok(PathBuf::from(OsString::from_wide(&name[..len as usize])))
 }
 
 pub fn serve(root: Root) -> Result<()> {
@@ -332,42 +343,85 @@ pub fn call(root: &Root, request: &Request, start: bool) -> Result<Reply> {
     rt.block_on(async {
         let mut options = ClientOptions::new();
         options.security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION);
+        let digest = file_digest(&env::current_exe()?)?;
         let deadline = Instant::now() + CONNECT_LIMIT;
-        let mut started = false;
-        let mut pipe = loop {
+        let mut launched = false;
+        let mut replacing = false;
+        loop {
             match options.open(&endpoint) {
-                Ok(pipe) => break pipe,
-                Err(error)
-                    if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32)
-                        && start
-                        && !started =>
-                {
-                    started = true;
-                    spawn_service(root)?;
+                Ok(mut pipe) => {
+                    let executable = peer_executable(&pipe, &sid)?;
+                    let peer_digest = file_digest(&executable)?;
+                    if peer_digest == digest {
+                        return exchange(&mut pipe, request).await;
+                    }
+                    if matches!(request.action, Action::Status {}) && !start {
+                        let mut reply = exchange(&mut pipe, request).await?;
+                        if let Some(status) = &mut reply.result {
+                            status["client_matches_service"] = false.into();
+                            status["peer_executable"] = serde_json::to_value(executable)?;
+                            status["peer_sha256"] = peer_digest.into();
+                        }
+                        return Ok(reply);
+                    }
+                    if matches!(request.action, Action::Stop {}) {
+                        return exchange(&mut pipe, request).await;
+                    }
+                    if !start {
+                        return Ok(Reply::failure("stale_service", "The running Toolchains service differs from the selected client. Start the selected client to replace it when idle."));
+                    }
+                    if !replacing {
+                        // Stop checks the queue and closes admission under the same lock.
+                        let stopped = exchange(&mut pipe, &Request::new(Action::Stop {})).await?;
+                        if !stopped.ok {
+                            let detail = stopped.error.map(|error| error.message).unwrap_or_default();
+                            return Ok(Reply::failure("stale_service", format!("The selected Toolchains client differs from the running service. Replacement was deferred. {detail}")));
+                        }
+                        replacing = true;
+                    }
                 }
-                Err(error)
-                    if Instant::now() < deadline
-                        && (error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32)
-                            || (started
-                                && error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32))) => {}
+                Err(error) if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) && start => {
+                    if !launched && service_lock_is_free(root)? {
+                        spawn_service(root)?;
+                        launched = true;
+                    }
+                }
+                Err(error) if error.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {}
                 Err(error) => return Err(error).context("Connect to Toolchains service"),
             }
+            ensure!(Instant::now() < deadline, "Timed out waiting for the selected Toolchains service");
             sleep(Duration::from_millis(40)).await;
-        };
-        verify_peer(&pipe, &sid)?;
-        timeout(FRAME_LIMIT, send(&mut pipe, request))
-            .await
-            .context("Request write timed out")??;
-        let bytes = timeout(REPLY_LIMIT, receive(&mut pipe))
-            .await
-            .context("Service reply timed out")??;
-        let reply: Reply = serde_json::from_slice(&bytes)?;
-        ensure!(
-            reply.version == VERSION,
-            "Unsupported Toolchains response version"
-        );
-        Ok(reply)
+        }
     })
+}
+
+fn service_lock_is_free(root: &Root) -> Result<bool> {
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(root.path().join("service.lock"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(true),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+        Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
+async fn exchange(pipe: &mut NamedPipeClient, request: &Request) -> Result<Reply> {
+    timeout(FRAME_LIMIT, send(pipe, request))
+        .await
+        .context("Request write timed out")??;
+    let bytes = timeout(REPLY_LIMIT, receive(pipe))
+        .await
+        .context("Service reply timed out")??;
+    let reply: Reply = serde_json::from_slice(&bytes)?;
+    ensure!(
+        reply.version == VERSION,
+        "Unsupported Toolchains response version"
+    );
+    Ok(reply)
 }
 
 async fn reply_to(mut pipe: NamedPipeServer, manager: Arc<Manager>) {

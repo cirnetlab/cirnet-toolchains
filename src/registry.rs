@@ -109,6 +109,10 @@ pub struct Environment {
     pub repository_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verification: bool,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub additional_tools: BTreeSet<String>,
     pub inputs: BTreeMap<String, String>,
     pub tools: Vec<Identity>,
     pub missing: BTreeMap<String, Requirement>,
@@ -123,15 +127,32 @@ impl Environment {
             self.missing.is_empty(),
             "Environment has unresolved requirements"
         );
-        let inherited_path = env::var_os("PATH");
-        let paths = self
-            .path_prepend
-            .iter()
-            .cloned()
-            .chain(inherited_path.iter().flat_map(env::split_paths));
+        let mut paths = self.path_prepend.clone();
+        #[cfg(windows)]
+        if let Some(root) = env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+        {
+            paths.extend([root.join("System32"), root]);
+        }
         command
             .env("PATH", env::join_paths(paths)?)
             .envs(&self.variables);
+        for name in [
+            "RUSTC_WRAPPER",
+            "RUSTC_WORKSPACE_WRAPPER",
+            "CARGO_BUILD_RUSTC",
+            "CARGO_BUILD_RUSTC_WRAPPER",
+            "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+            "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER",
+            "NODE_OPTIONS",
+            "NODE_PATH",
+            "PYTHONHOME",
+            "PYTHONPATH",
+            "GIT_CONFIG_PARAMETERS",
+        ] {
+            command.env_remove(name);
+        }
         Ok(())
     }
 }
@@ -314,6 +335,7 @@ impl Registry {
         ]
     }
 
+    #[cfg(test)]
     pub(crate) fn requirements(
         &self,
         repository: &Path,
@@ -347,6 +369,12 @@ impl Registry {
             .map(|git| local_origin(&git.executable, repository))
             .transpose()?
             .flatten();
+        if revision.is_none()
+            && let Some(git) = &git
+            && let Some(head) = crate::source::working_head(&git.executable, repository)?
+        {
+            inputs.insert("git-head".into(), head);
+        }
         let source = if let Some(revision) = revision {
             let git = git
                 .as_ref()
@@ -379,12 +407,9 @@ impl Registry {
                     .get("name")
                     .and_then(toml::Value::as_str)
                     .and_then(|name| match name {
-                        "cirnet-cli" | "cirnet-toolchains" => {
-                            Self::profiles().iter().copied().find(|id| *id == name)
-                        }
                         "cirnet-remote-native" => Some("cirnet-remote"),
                         "cirnet-rules" => Some("cirnet-testing"),
-                        _ => None,
+                        _ => Self::profiles().iter().copied().find(|id| *id == name),
                     });
                 manifest_ids.extend(declared);
                 manifest_ids.extend(named);
@@ -682,6 +707,18 @@ impl Registry {
         verification: bool,
         additional_tools: &[String],
     ) -> Result<Environment> {
+        Ok(self
+            .resolve_requirements(repo, revision, verification, additional_tools)?
+            .0)
+    }
+
+    pub(crate) fn resolve_requirements(
+        &self,
+        repo: &Path,
+        revision: Option<&str>,
+        verification: bool,
+        additional_tools: &[String],
+    ) -> Result<(Environment, BTreeMap<String, Requirement>)> {
         let repository = repo.canonicalize().context("Open repository directory")?;
         let (requirements, inputs, id) =
             self.requirements_for(&repository, revision, verification, additional_tools)?;
@@ -712,7 +749,7 @@ impl Registry {
         let mut variables = BTreeMap::new();
         #[cfg(windows)]
         variables.append(&mut kit.variables);
-        for (id, requirement) in requirements {
+        for (id, requirement) in requirements.clone() {
             let tool = match id.as_str() {
                 "rustc" => rustc.clone(),
                 "cargo" | "cargo-clippy" | "rustfmt" => rustc
@@ -737,6 +774,13 @@ impl Registry {
                     }
                     if id == "go" {
                         variables.insert("GOTOOLCHAIN".into(), "local".into());
+                    }
+                    #[cfg(windows)]
+                    if id == "git" {
+                        // MinGit may load templates through a path deeper than MAX_PATH.
+                        variables.insert("GIT_CONFIG_COUNT".into(), "1".into());
+                        variables.insert("GIT_CONFIG_KEY_0".into(), "core.longpaths".into());
+                        variables.insert("GIT_CONFIG_VALUE_0".into(), "true".into());
                     }
                     tools.push(tool);
                 }
@@ -763,29 +807,36 @@ impl Registry {
                 path_prepend.push(path);
             }
         }
+        let additional_tools: BTreeSet<_> = additional_tools.iter().cloned().collect();
         let fingerprint = digest(&serde_json::to_vec(&(
             &repository,
             id,
             revision,
             verification,
+            &additional_tools,
             &inputs,
             &tools,
             &missing,
             &path_prepend,
             &variables,
         ))?);
-        Ok(Environment {
-            schema: 1,
-            repository,
-            repository_id: id.map(str::to_owned),
-            revision: revision.map(str::to_owned),
-            inputs,
-            tools,
-            missing,
-            path_prepend,
-            variables,
-            fingerprint,
-        })
+        Ok((
+            Environment {
+                schema: 1,
+                repository,
+                repository_id: id.map(str::to_owned),
+                revision: revision.map(str::to_owned),
+                verification,
+                additional_tools,
+                inputs,
+                tools,
+                missing,
+                path_prepend,
+                variables,
+                fingerprint,
+            },
+            requirements,
+        ))
     }
 
     pub(crate) fn discover(

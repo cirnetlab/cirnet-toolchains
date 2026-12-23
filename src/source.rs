@@ -121,6 +121,18 @@ impl Commit {
     }
 }
 
+pub(crate) fn working_head(git: &Path, root: &Path) -> Result<Option<String>> {
+    let (status, bytes) = capture_status(
+        git_command(git, root).args(["rev-parse", "--verify", "HEAD"]),
+        128,
+    )?;
+    if status.code() == Some(128) {
+        return Ok(None);
+    }
+    ensure!(status.success(), "Cannot read the checkout's Git HEAD");
+    Ok(Some(String::from_utf8(bytes)?.trim().to_owned()))
+}
+
 pub(crate) fn local_origin(git: &Path, root: &Path) -> Result<Option<String>> {
     let (status, bytes) = capture_status(
         git_command(git, root).args([

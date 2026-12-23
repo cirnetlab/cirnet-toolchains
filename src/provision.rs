@@ -193,7 +193,9 @@ pub(crate) struct Step {
     pub requires_approval: bool,
     pub requirement: Requirement,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub owner_action: Option<&'static str>,
+    pub owner_action: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub blocked_by: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -211,8 +213,12 @@ pub(crate) fn preview(
     operation: Operation,
     offline: bool,
 ) -> Result<Plan> {
-    let environment = registry.resolve(&profile.repository)?;
-    let (mut requirements, _) = registry.requirements(&environment.repository)?;
+    let (environment, mut requirements) = registry.resolve_requirements(
+        &profile.repository,
+        profile.revision.as_deref(),
+        profile.verification || operation == Operation::Verify,
+        &profile.additional_tools,
+    )?;
     let order = registry.tool_order(requirements.keys().cloned())?;
     let mut steps = Vec::new();
     for tool in order {
@@ -259,19 +265,35 @@ pub(crate) fn preview(
             (None, Some(package)) => ("install", Some(package)),
             (None, None) => ("manual", None),
         };
-        if disposition == "install"
-            && registry.dependencies(&tool).iter().any(|dependency| {
+        let blocked_by: Vec<_> = registry
+            .dependencies(&tool)
+            .iter()
+            .filter(|dependency| {
                 steps.iter().any(|step| {
-                    step.tool == *dependency
+                    step.tool == **dependency
                         && matches!(step.disposition, "manual" | "missing" | "blocked")
                 })
             })
+            .cloned()
+            .collect();
+        if matches!(disposition, "install" | "bundled" | "manual" | "missing")
+            && !blocked_by.is_empty()
         {
             disposition = "blocked";
             package = None;
         }
+        let owner_action = match (
+            disposition,
+            package.as_ref().map(|package| &package.provider),
+        ) {
+            ("manual", Some(Provider::Manual { instruction })) => Some(instruction.clone()),
+            ("manual" | "missing", _) => Some(owner_action(&tool).into()),
+            _ => None,
+        };
+        if disposition == "manual" {
+            package = None;
+        }
         let requires_approval = package.as_ref().is_some_and(Package::requires_approval);
-        let owner_action = matches!(disposition, "manual" | "missing").then(|| owner_action(&tool));
         steps.push(Step {
             tool,
             disposition,
@@ -279,6 +301,7 @@ pub(crate) fn preview(
             requires_approval,
             requirement,
             owner_action,
+            blocked_by,
         });
     }
     let fingerprint = digest(&serde_json::to_vec(&(
@@ -319,35 +342,65 @@ pub(crate) fn execute(
     root: &Root,
     registry: &Registry,
     plan: &Plan,
+    allow_installer: bool,
     stop: &AtomicBool,
     log: &mut File,
     progress: impl Fn(usize, usize) -> Result<()>,
-) -> Result<Environment> {
-    // Complete reviewed automated steps even when another tool needs an owner action.
-    // The final readiness check still requires every tool.
-
+) -> Result<(Environment, std::collections::BTreeMap<String, String>)> {
+    let mut pending = std::collections::BTreeMap::new();
     for (index, step) in plan.steps.iter().enumerate() {
         checkpoint(stop)?;
         progress(index, plan.steps.len())?;
         writeln!(log, "{} {}", step.disposition, step.tool)?;
-        if let Some(package) = &step.package {
+        let dependencies: Vec<_> = registry
+            .dependencies(&step.tool)
+            .iter()
+            .filter(|dependency| pending.contains_key(*dependency))
+            .cloned()
+            .collect();
+        let reason = if !dependencies.is_empty() {
+            Some(format!("Requires {}", dependencies.join(", ")))
+        } else if step.requires_approval && !allow_installer {
+            Some("Requires explicit installer or source-build approval".into())
+        } else {
+            step.owner_action.clone()
+        };
+        if let Some(reason) = reason {
+            writeln!(log, "pending {}: {reason}", step.tool)?;
+            pending.insert(step.tool.clone(), reason);
+        } else if let Some(package) = &step.package {
             install(root, registry, &step.tool, package, plan.offline, stop, log)?;
         }
     }
     checkpoint(stop)?;
-    let resolved = registry.resolve(&plan.environment.repository)?;
-    ensure!(
-        resolved.missing.is_empty(),
-        "Environment still has missing requirements: {}",
-        resolved
-            .missing
-            .keys()
+    let resolved = registry.resolve_with(
+        &plan.environment.repository,
+        plan.environment.revision.as_deref(),
+        plan.environment.verification,
+        &plan
+            .environment
+            .additional_tools
+            .iter()
             .cloned()
-            .collect::<Vec<_>>()
-            .join(", ")
+            .collect::<Vec<_>>(),
+    )?;
+    ensure!(
+        plan.environment
+            .inputs
+            .iter()
+            .all(|(name, hash)| resolved.inputs.get(name) == Some(hash)),
+        "Repository inputs changed during provisioning"
     );
+    for tool in resolved.missing.keys() {
+        ensure!(
+            pending.contains_key(tool),
+            "Provider did not resolve {tool}"
+        );
+    }
     for step in &plan.steps {
-        if let Some(package) = &step.package {
+        if let Some(package) = &step.package
+            && !pending.contains_key(&step.tool)
+        {
             ensure!(
                 resolved.tools.iter().any(|tool| tool.tool == step.tool
                     && package.matches_version(&step.tool, &tool.version)),
@@ -359,7 +412,7 @@ pub(crate) fn execute(
     }
     checkpoint(stop)?;
     progress(plan.steps.len(), plan.steps.len())?;
-    Ok(resolved)
+    Ok((resolved, pending))
 }
 
 fn install(

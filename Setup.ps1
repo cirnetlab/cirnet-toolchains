@@ -5,6 +5,8 @@ param(
     [string]$ExistingRoot,
     [string]$ManagedRoot,
     [string[]]$Repository,
+    [string[]]$AdditionalTool,
+    [Parameter(ParameterSetName = 'Source')][switch]$BuildFromSource,
     [Parameter(ParameterSetName = 'Prebuilt')][string]$PrebuiltVersion,
     [Parameter(Mandatory, ParameterSetName = 'Prebuilt')][string]$Prebuilt,
     [Parameter(Mandatory, ParameterSetName = 'Prebuilt')][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$PrebuiltSha256,
@@ -26,8 +28,13 @@ foreach ($path in @($Root, $ExistingRoot, $ManagedRoot)) {
 }
 $Root = [IO.Path]::GetFullPath($Root)
 if (!$ExistingRoot) {
-    $adjacent = Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'tools-environment'
-    if (Test-Path -LiteralPath $adjacent -PathType Container) { $ExistingRoot = $adjacent }
+    $ExistingRoot = $env:CIRNET_TOOLCHAINS_EXISTING_ROOT
+    for ($directory = Split-Path -Parent $PSScriptRoot; !$ExistingRoot -and $directory; $directory = Split-Path -Parent $directory) {
+        $adjacent = Join-Path $directory 'tools-environment'
+        if (Test-Path -LiteralPath $adjacent -PathType Container) { $ExistingRoot = $adjacent }
+        if ($directory -eq [IO.Path]::GetPathRoot($directory)) { break }
+    }
+    if ($ExistingRoot -and $ExistingRoot -notmatch '^[A-Za-z]:[\\/]') { throw 'Use an absolute local existing tool directory.' }
 }
 $null = [IO.Directory]::CreateDirectory($Root)
 $lock = [IO.File]::Open((Join-Path $Root 'bootstrap.lock'), [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
@@ -170,12 +177,13 @@ try {
         $sha256 = $PrebuiltSha256.ToLowerInvariant()
         if ($PrebuiltVersion) { $version = $PrebuiltVersion }
         $sourceKind = 'prebuilt'
-    } elseif ($selected -and $selected.schema -eq 1 -and $selected.kind -eq 'prebuilt' -and $selected.version -eq $version -and
-        $selected.sha256 -cmatch '^[a-f0-9]{64}$') {
+    } elseif (!$BuildFromSource -and $selected -and $selected.schema -eq 1 -and $selected.kind -in @('prebuilt','source') -and
+        $selected.version -match '^\d+\.\d+\.\d+(?:[-+][A-Za-z0-9.+-]+)?$' -and $selected.sha256 -cmatch '^[a-f0-9]{64}$') {
+        $version = $selected.version
         $sha256 = $selected.sha256
         $source = Join-Path $Root "clients/$sha256/cirnet-toolchains.exe"
         Assert-Hash $source $sha256
-        $sourceKind = 'prebuilt'
+        $sourceKind = $selected.kind
     } else {
         $sourceKind = 'source'
         $rustHome = Join-Path $Root 'bootstrap/rustup'
@@ -298,6 +306,7 @@ try {
     foreach ($checkout in $Repository) {
         $path = (Resolve-Path -LiteralPath $checkout).ProviderPath
         $profile = @{repository=$path}
+        if ($AdditionalTool) { $profile.additional_tools = $AdditionalTool }
         $preview = @{action='preview'; profile=$profile; operation='setup'; offline=[bool]$Offline}
         $plan = Invoke-ToolchainsRequest $preview
         $rust = $plan.environment.missing.rustc
@@ -321,9 +330,7 @@ try {
         }
         $installerReview = @($plan.steps | Where-Object requires_approval)
         if ($installerReview.Count) {
-            Write-Warning "$path has provisioning steps that require individual approval. Review the plan and submit it with cnl tools setup."
-            $results += [pscustomobject]@{ repository=$path; preview=$plan; ownerActions=$installerReview; ready=$false }
-            continue
+            Write-Warning "$path requires individual installer approval. Independent steps will run. Review the remaining plan with cnl tools setup."
         }
         $job = Invoke-ToolchainsRequest @{
             action='submit'; profile=$profile; operation='setup'; offline=[bool]$Offline
@@ -335,10 +342,13 @@ try {
             Start-Sleep -Milliseconds 500
             $job = Invoke-ToolchainsRequest @{action='job'; id=$job.id}
         } while ($job.phase -in @('queued','running','cancelling'))
-        $owners = @($plan.steps | Where-Object owner_action)
+        $pending = $job.pending
+        $owners = @($plan.steps | Where-Object { $_.owner_action -or $_.requires_approval })
         if ($job.phase -ne 'succeeded') {
             Write-Warning "Setup for $path ended with job $($job.id) $($job.phase). $($job.error)"
-            foreach ($step in $owners) { Write-Warning $step.owner_action }
+            if ($pending) {
+                foreach ($entry in $pending.PSObject.Properties) { Write-Warning "$($entry.Name): $($entry.Value)" }
+            }
         }
         $results += [pscustomobject]@{ repository=$path; job=$job; ownerActions=$owners; ready=($job.phase -eq 'succeeded') }
     }

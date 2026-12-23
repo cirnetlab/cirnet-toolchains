@@ -78,6 +78,12 @@ pub enum Action {
 #[serde(deny_unknown_fields)]
 pub struct Profile {
     pub repository: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub verification: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_tools: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

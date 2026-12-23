@@ -31,6 +31,7 @@ enum Phase {
     Failed,
     Cancelled,
     Interrupted,
+    Blocked,
 }
 
 impl Phase {
@@ -54,6 +55,8 @@ struct Job {
     total_steps: usize,
     error: Option<String>,
     environment_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pending: BTreeMap<String, String>,
 }
 
 struct State {
@@ -64,6 +67,7 @@ struct State {
 
 pub(crate) struct Manager {
     root: Root,
+    identity: Value,
     state: Mutex<State>,
 }
 
@@ -95,8 +99,12 @@ impl Manager {
             }
             jobs.insert(job.id, job);
         }
+        let executable = std::env::current_exe()?;
+        let identity = json!({"version": env!("CARGO_PKG_VERSION"), "protocol": crate::protocol::VERSION,
+            "sha256": crate::store::file_digest(&executable)?, "executable": executable});
         Ok(Arc::new(Self {
             root,
+            identity,
             state: Mutex::new(State {
                 jobs,
                 active: None,
@@ -119,7 +127,8 @@ impl Manager {
             Action::Status {} => {
                 let state = self.state.lock().unwrap();
                 Ok(json!({"pid": std::process::id(), "root": self.root.path(),
-                        "config_path": self.root.path().join("config.json"),
+                        "config_path": self.root.path().join("config.json"), "service": self.identity,
+                        "client_matches_service": true,
                         "managed_path": self.registry()?.managed_path(),
                         "active_jobs": state.jobs.values().filter(|j| j.phase.active()).count(), "stopping": state.stop}))
             }
@@ -179,7 +188,7 @@ impl Manager {
                 let state = self.state.lock().unwrap();
                 let job = state.jobs.get(&id).context("Unknown job ID")?;
                 let mut value = serde_json::to_value(job)?;
-                if job.phase == Phase::Succeeded {
+                if matches!(job.phase, Phase::Succeeded | Phase::Blocked) {
                     value["environment_lock"] = json!(
                         self.root
                             .path()
@@ -235,9 +244,9 @@ impl Manager {
                 ensure!(
                     matches!(
                         job.phase,
-                        Phase::Interrupted | Phase::Failed | Phase::Cancelled
+                        Phase::Interrupted | Phase::Failed | Phase::Cancelled | Phase::Blocked
                     ),
-                    "Only interrupted, failed or cancelled jobs can be recovered"
+                    "Only interrupted, failed, blocked or cancelled jobs can be recovered"
                 );
                 self.submit(
                     job.profile,
@@ -289,7 +298,7 @@ impl Manager {
             return Ok(json!(job));
         }
         let plan = computed?;
-        check_plan(&plan, &preview, allow_installer)?;
+        check_plan(&plan, &preview)?;
         ensure!(!state.stop, "Service is stopping");
         ensure!(
             state.jobs.values().filter(|job| job.phase.active()).count() < 16,
@@ -300,6 +309,7 @@ impl Manager {
             id,
             profile: Profile {
                 repository: plan.environment.repository,
+                ..profile
             },
             operation,
             preview,
@@ -312,6 +322,7 @@ impl Manager {
             total_steps: plan.steps.len(),
             error: None,
             environment_fingerprint: None,
+            pending: BTreeMap::new(),
         };
         self.replace(&mut state, &mut job)?;
         drop(state);
@@ -365,10 +376,27 @@ impl Manager {
             let result = self.run(&job, &stop);
             let mut state = self.state.lock().unwrap();
             job = state.jobs[&job.id].clone();
+            let result = result.and_then(|(environment, pending)| {
+                provision::checkpoint(&stop)?;
+                write_json(
+                    &self
+                        .root
+                        .path()
+                        .join("environments")
+                        .join(format!("{}.json", job.id)),
+                    &environment,
+                )?;
+                Ok((environment, pending))
+            });
             match result {
-                Ok(environment) => {
-                    job.phase = Phase::Succeeded;
+                Ok((environment, pending)) => {
+                    job.phase = if pending.is_empty() {
+                        Phase::Succeeded
+                    } else {
+                        Phase::Blocked
+                    };
                     job.environment_fingerprint = Some(environment.fingerprint);
+                    job.pending = pending;
                     job.error = None;
                 }
                 Err(error) => {
@@ -398,7 +426,7 @@ impl Manager {
         }
     }
 
-    fn run(&self, job: &Job, stop: &AtomicBool) -> Result<Environment> {
+    fn run(&self, job: &Job, stop: &AtomicBool) -> Result<(Environment, BTreeMap<String, String>)> {
         let registry = self.registry()?;
         let _install_lock = if job.operation == Operation::Verify {
             None
@@ -406,15 +434,16 @@ impl Manager {
             Some(registry.lock_managed()?)
         };
         let plan = provision::preview(&registry, &job.profile, job.operation, job.offline)?;
-        check_plan(&plan, &job.preview, job.allow_installer)?;
+        check_plan(&plan, &job.preview)?;
         let mut log = OpenOptions::new()
             .create_new(true)
             .write(true)
             .open(self.log_path(job.id))?;
-        let environment = provision::execute(
+        provision::execute(
             &self.root,
             &registry,
             &plan,
+            job.allow_installer,
             stop,
             &mut log,
             |completed, total| {
@@ -424,27 +453,14 @@ impl Manager {
                 latest.total_steps = total;
                 self.replace(&mut state, &mut latest)
             },
-        )?;
-        write_json(
-            &self
-                .root
-                .path()
-                .join("environments")
-                .join(format!("{}.json", job.id)),
-            &environment,
-        )?;
-        Ok(environment)
+        )
     }
 }
 
-fn check_plan(plan: &Plan, expected: &str, allow_installer: bool) -> Result<()> {
+fn check_plan(plan: &Plan, expected: &str) -> Result<()> {
     ensure!(
         plan.fingerprint == expected,
         "Preview changed. Review a fresh preview before submitting."
-    );
-    ensure!(
-        allow_installer || plan.steps.iter().all(|step| !step.requires_approval),
-        "Selected providers require explicit installer or source-build approval"
     );
     Ok(())
 }
