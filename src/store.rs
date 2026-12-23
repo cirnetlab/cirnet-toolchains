@@ -53,6 +53,11 @@ impl Root {
     }
 }
 
+pub(crate) fn display_path(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    path.strip_prefix(r"\\?\").unwrap_or(&path).to_owned()
+}
+
 pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     let file = match fs::File::open(path) {
         Ok(file) => file,

@@ -1,5 +1,6 @@
 {
   "schema": 1,
+  "rust_version": "1.99.1",
   "rustup": {
     "version": "1.29.0",
     "url": "https://static.rust-lang.org/rustup/archive/1.29.0/x86_64-pc-windows-msvc/rustup-init.exe",

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     source::{Source, local_origin},
-    store::{Root, digest, file_digest, read_json},
+    store::{Root, capture, digest, file_digest, read_json},
 };
 
 const REPOSITORY_INPUTS: &[&str] = &[
@@ -25,6 +25,8 @@ const REPOSITORY_INPUTS: &[&str] = &[
     "go.sum",
     "package.json",
     "package-lock.json",
+    "pyproject.toml",
+    "requirements.txt",
     "pnpm-lock.yaml",
     "yarn.lock",
     "CMakeLists.txt",
@@ -44,8 +46,17 @@ struct Catalog {
     tools: BTreeMap<String, Tool>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Tier {
+    Development,
+    Testing,
+    System,
+}
+
 #[derive(Deserialize)]
 struct Tool {
+    tier: Tier,
     executable: String,
     probe: Vec<String>,
     #[serde(default)]
@@ -53,11 +64,13 @@ struct Tool {
     legacy: Option<String>,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Config {
     pub existing_root: Option<PathBuf>,
     pub managed_root: Option<PathBuf>,
+    pub development_root: Option<PathBuf>,
+    pub testing_root: Option<PathBuf>,
     #[serde(default)]
     pub executables: BTreeMap<String, Vec<PathBuf>>,
     #[cfg(windows)]
@@ -70,6 +83,8 @@ pub struct Requirement {
     pub minimum: Option<String>,
     pub exact: Option<String>,
     pub node_engine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub python_spec: Option<String>,
 }
 
 impl Requirement {
@@ -85,6 +100,10 @@ impl Requirement {
                 .node_engine
                 .as_deref()
                 .is_none_or(|range| node_range(range, version))
+            && self
+                .python_spec
+                .as_deref()
+                .is_none_or(|spec| python_spec_matches(spec, version))
     }
 }
 
@@ -95,6 +114,8 @@ pub struct Identity {
     pub version: String,
     pub sha256: String,
     pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) tier: Option<Tier>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub package_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -173,6 +194,8 @@ pub(crate) struct Receipt {
 pub struct Registry {
     root: Root,
     managed: PathBuf,
+    development: PathBuf,
+    testing: PathBuf,
     catalog: Catalog,
     pub(crate) config: Config,
 }
@@ -180,10 +203,47 @@ pub struct Registry {
 type RepositoryRequirements = (
     BTreeMap<String, Requirement>,
     BTreeMap<String, String>,
-    Option<&'static str>,
+    Option<String>,
 );
 
-fn repository_id(value: &str) -> Option<&'static str> {
+type ToolVersion = (u64, u64, u64);
+type VersionClause<'a> = (&'a str, ToolVersion);
+
+fn python_clauses(spec: &str) -> Option<Vec<VersionClause<'_>>> {
+    spec.split(',')
+        .map(|clause| {
+            let clause = clause.trim();
+            let op = [">=", "<=", "==", "!=", ">", "<"]
+                .into_iter()
+                .find(|op| clause.starts_with(op))?;
+            let value = clause.strip_prefix(op)?.trim();
+            if value.is_empty()
+                || !value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || byte == b'.')
+            {
+                return None;
+            }
+            Some((op, version_tuple(value)?))
+        })
+        .collect()
+}
+
+fn python_spec_matches(spec: &str, version: ToolVersion) -> bool {
+    python_clauses(spec).is_some_and(|clauses| {
+        clauses.into_iter().all(|(op, target)| match op {
+            ">=" => version >= target,
+            "<=" => version <= target,
+            "==" => version == target,
+            "!=" => version != target,
+            ">" => version > target,
+            "<" => version < target,
+            _ => false,
+        })
+    })
+}
+
+fn repository_id(value: &str) -> Option<String> {
     let lower = value.trim().to_ascii_lowercase();
     let slug = [
         "https://github.com/cirnetlab/",
@@ -194,7 +254,16 @@ fn repository_id(value: &str) -> Option<&'static str> {
     .iter()
     .find_map(|prefix| lower.strip_prefix(prefix))?;
     let slug = slug.strip_suffix(".git").unwrap_or(slug);
-    Registry::profiles().iter().copied().find(|id| *id == slug)
+    if slug == "cirnet-rules" {
+        return Some("cirnet-testing".into());
+    }
+    let name = slug.strip_prefix("cirnet-")?;
+    (!name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'))
+    .then(|| slug.to_owned())
 }
 
 impl Catalog {
@@ -249,6 +318,14 @@ impl Registry {
             Some(path) => Root::local_path(&path)?.join(".cirnet-toolchains"),
             None => root.path().to_path_buf(),
         };
+        let configured_tier = |path: Option<&Path>| -> Result<PathBuf> {
+            Ok(match path {
+                Some(path) => Root::local_path(path)?.join(".cirnet-toolchains"),
+                None => managed.clone(),
+            })
+        };
+        let development = configured_tier(config.development_root.as_deref())?;
+        let testing = configured_tier(config.testing_root.as_deref())?;
         for (id, candidates) in &config.executables {
             ensure!(
                 catalog.tools.contains_key(id),
@@ -273,8 +350,11 @@ impl Registry {
         #[cfg(windows)]
         for (tool, packages) in &config.packages {
             ensure!(
-                catalog.tools.contains_key(tool),
-                "Unknown package tool {tool}"
+                catalog
+                    .tools
+                    .get(tool)
+                    .is_some_and(|tool| tool.tier != Tier::System),
+                "Unknown or detection-only package tool {tool}"
             );
             let mut versions = BTreeSet::new();
             for package in packages {
@@ -288,6 +368,8 @@ impl Registry {
         Ok(Self {
             root,
             managed,
+            development,
+            testing,
             catalog,
             config,
         })
@@ -297,22 +379,123 @@ impl Registry {
         &self.managed
     }
 
+    pub(crate) fn tier(&self, id: &str) -> Tier {
+        self.catalog.tools[id].tier
+    }
+
+    pub(crate) fn package_store(&self, id: &str) -> &Path {
+        match self.tier(id) {
+            Tier::Development => &self.development,
+            Tier::Testing => &self.testing,
+            Tier::System => &self.managed,
+        }
+    }
+
+    pub(crate) fn stores(&self) -> [&Path; 3] {
+        [&self.managed, &self.development, &self.testing]
+    }
+
     #[cfg(windows)]
-    pub(crate) fn lock_managed(&self) -> Result<fs::File> {
-        let managed = Root::at(&self.managed)?;
+    pub(crate) fn lock_managed(&self) -> Result<Vec<fs::File>> {
+        let mut locks = Vec::new();
+        for path in BTreeSet::from(self.stores()) {
+            let managed = Root::at(path)?;
+            ensure!(
+                managed.path() == path,
+                "Managed tool storage must not redirect"
+            );
+            let lock = fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .read(true)
+                .write(true)
+                .open(managed.path().join("install.lock"))?;
+            lock.try_lock()
+                .context("Another service is provisioning this tool storage")?;
+            locks.push(lock);
+        }
+        Ok(locks)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn workspace(
+        &self,
+        root: &Path,
+        repositories: &[PathBuf],
+    ) -> Result<BTreeMap<PathBuf, String>> {
+        let root = Root::local_path(root)?;
+        ensure!(root.is_dir(), "Workspace must be a local directory");
+        let git = self
+            .discover("git", &Requirement::default(), None)
+            .context("Workspace discovery needs Git. Provision it with --tool git first.")?;
+        let explicit = !repositories.is_empty();
+        let candidates = if explicit {
+            repositories
+                .iter()
+                .map(|path| root.join(path))
+                .collect::<Vec<_>>()
+        } else {
+            fs::read_dir(&root)?
+                .map(|entry| entry.map(|entry| entry.path()))
+                .collect::<std::io::Result<Vec<_>>>()?
+        };
         ensure!(
-            managed.path() == self.managed,
-            "Managed tool storage must not redirect"
+            candidates.len() <= 512,
+            "Select at most 512 workspace directories"
         );
-        let lock = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(managed.path().join("install.lock"))?;
-        lock.try_lock()
-            .context("Another service is provisioning this tool storage")?;
-        Ok(lock)
+        let mut result = BTreeMap::new();
+        for candidate in candidates {
+            let path = match candidate.canonicalize() {
+                Ok(path) => path,
+                Err(_) if !explicit => continue,
+                Err(error) => return Err(error).with_context(|| candidate.display().to_string()),
+            };
+            if path != root && path.starts_with(&root) && path.join(".git").exists() {
+                let origin = match local_origin(&git.executable, &path) {
+                    Ok(origin) => origin,
+                    Err(_) if !explicit => continue,
+                    Err(error) => return Err(error).with_context(|| path.display().to_string()),
+                };
+                if let Some(id) = origin.as_deref().and_then(repository_id) {
+                    result.insert(path, id);
+                    continue;
+                }
+            }
+            ensure!(
+                !explicit,
+                "Not a CIRNETLAB checkout inside the workspace: {}",
+                candidate.display()
+            );
+        }
+        Ok(result)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn workspace_tools(path: &Path) -> Result<Vec<String>> {
+        let source = Source::working_tree(path);
+        if source.read("package-lock.json")?.is_none() {
+            return Ok(Vec::new());
+        }
+        let Some(manifest) = source.read("package.json")? else {
+            return Ok(Vec::new());
+        };
+        let manifest: serde_json::Value = serde_json::from_str(&manifest)?;
+        Ok([
+            ("eslint", "eslint"),
+            ("vitest", "vitest"),
+            ("playwright", "@playwright/test"),
+            ("playwright", "playwright"),
+        ]
+        .into_iter()
+        .filter(|(_, package)| {
+            ["dependencies", "devDependencies"]
+                .iter()
+                .any(|key| manifest[*key][*package].is_string())
+        })
+        .map(|(id, _)| id.into())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect())
     }
 
     pub fn profiles() -> &'static [&'static str] {
@@ -412,7 +595,7 @@ impl Registry {
                         _ => Self::profiles().iter().copied().find(|id| *id == name),
                     });
                 manifest_ids.extend(declared);
-                manifest_ids.extend(named);
+                manifest_ids.extend(named.map(str::to_owned));
             }
             let version = manifest
                 .get("package")
@@ -475,6 +658,7 @@ impl Registry {
                     minimum: version.map(str::to_owned),
                     exact: channel,
                     node_engine: None,
+                    python_spec: None,
                 },
             );
             if cfg!(windows) {
@@ -504,6 +688,7 @@ impl Registry {
                     minimum: minimum.map(str::to_owned),
                     exact: None,
                     node_engine: None,
+                    python_spec: None,
                 },
             );
             read("go.sum", &mut inputs)?;
@@ -520,6 +705,7 @@ impl Registry {
                 "node".into(),
                 Requirement {
                     node_engine: parsed["engines"]["node"].as_str().map(str::to_owned),
+                    python_spec: None,
                     ..Requirement::default()
                 },
             );
@@ -535,6 +721,23 @@ impl Registry {
                     requirements.entry("npm".into()).or_default();
                 }
             }
+        }
+        if let Some(manifest) = read("pyproject.toml", &mut inputs)? {
+            let manifest: toml::Value = toml::from_str(&manifest)?;
+            let spec = manifest
+                .get("project")
+                .and_then(|p| p.get("requires-python"))
+                .and_then(toml::Value::as_str);
+            if let Some(spec) = spec {
+                ensure!(
+                    python_clauses(spec).is_some(),
+                    "Unsupported Python version constraint {spec}"
+                );
+            }
+            requirements.entry("python".into()).or_default().python_spec = spec.map(str::to_owned);
+            requirements.entry("pip".into()).or_default();
+        } else if read("requirements.txt", &mut inputs)?.is_some() {
+            requirements.entry("pip".into()).or_default();
         }
         for file in ["CMakeLists.txt", "desktop/CMakeLists.txt"] {
             if file == "desktop/CMakeLists.txt" && verification {
@@ -579,14 +782,16 @@ impl Registry {
         let origin_id = origin.as_deref().and_then(repository_id);
         ensure!(
             manifest_ids.len() <= 1
-                && origin_id.is_none_or(|origin| manifest_ids.iter().all(|id| *id == origin)),
+                && origin_id
+                    .as_ref()
+                    .is_none_or(|origin| manifest_ids.iter().all(|id| id == origin)),
             "CIRNET repository identity differs between the manifests and local Git origin"
         );
-        let id = origin_id.or_else(|| manifest_ids.first().copied());
-        if let Some(origin) = origin_id {
+        if let Some(origin) = &origin_id {
             inputs.insert("repository-origin".into(), digest(origin.as_bytes()));
         }
-        match id {
+        let id = origin_id.or_else(|| manifest_ids.first().cloned());
+        match id.as_deref() {
             Some("cirnet-cli") => {
                 read("docs/en/index.md", &mut inputs)?;
                 requirements.entry("git".into()).or_default();
@@ -626,7 +831,7 @@ impl Registry {
             _ => {}
         }
         ensure!(
-            !requirements.is_empty(),
+            !requirements.is_empty() || !additional_tools.is_empty(),
             "No supported build requirements found in {}",
             repository.display()
         );
@@ -660,13 +865,30 @@ impl Registry {
         self.catalog.order(tools)
     }
 
+    #[cfg(windows)]
+    pub(crate) fn tier_inventory(&self, tier: Option<Tier>) -> serde_json::Value {
+        let entries: Vec<_> = self.inventory().into_iter().filter_map(|(id, installed)| {
+            let selected = self.tier(&id);
+            (tier.is_none_or(|tier| selected == tier)).then(|| serde_json::json!({
+                "tool": id, "tier": selected, "installed": installed,
+                "versions": self.config.packages.get(&id).map(|items| items.iter().map(|p| &p.version).collect::<Vec<_>>()).unwrap_or_default(),
+                "storage": (selected != Tier::System).then(|| self.package_store(&id)),
+            }))
+        }).collect();
+        serde_json::json!({"tools": entries, "development_path": self.development, "testing_path": self.testing})
+    }
+
     pub fn inventory(&self) -> BTreeMap<String, Option<Identity>> {
         let default = Requirement::default();
         let rustc = self.discover("rustc", &default, None);
         let node = self.discover("node", &default, None);
+        let python = self.discover("python", &default, None);
         #[cfg(windows)]
-        let mut kit =
-            crate::windows_kit::Kit::detect(Some(&default), self.config.existing_root.as_deref());
+        let mut kit = crate::windows_kit::Kit::detect(
+            Some(&default),
+            self.config.existing_root.as_deref(),
+            self.discover("qt", &default, None),
+        );
         self.catalog
             .tools
             .keys()
@@ -674,6 +896,8 @@ impl Registry {
                 let identity = match id.as_str() {
                     "rustc" => rustc.clone(),
                     "node" => node.clone(),
+                    "python" => python.clone(),
+                    "pip" => python.as_ref().and_then(|tool| self.pip(tool)),
                     "npm" => node.as_ref().and_then(|node| self.npm(node, &default)),
                     "rust-src" | "llvm-tools-preview" => {
                         rustc.as_ref().and_then(|tool| rust_component(id, tool))
@@ -730,6 +954,9 @@ impl Registry {
             crate::windows_kit::Kit::detect(
                 requirements.get("qt"),
                 self.config.existing_root.as_deref(),
+                requirements
+                    .get("qt")
+                    .and_then(|req| self.discover("qt", req, None)),
             )
         } else {
             crate::windows_kit::Kit::default()
@@ -746,7 +973,37 @@ impl Registry {
             })
             .or_else(|| self.discover("node", req, None))
         });
+        let python = requirements
+            .get("python")
+            .and_then(|req| {
+                self.discover_matching("python", req, None, |python| {
+                    requirements
+                        .get("pip")
+                        .is_none_or(|_| self.pip(python).is_some())
+                })
+            })
+            .or_else(|| {
+                requirements
+                    .get("python")
+                    .and_then(|req| self.discover("python", req, None))
+            });
         let mut variables = BTreeMap::new();
+        if self.testing != self.managed
+            || self.config.testing_root.is_some()
+            || requirements
+                .keys()
+                .any(|tool| Self::web_package(tool).is_some())
+        {
+            variables.insert(
+                "PLAYWRIGHT_BROWSERS_PATH".into(),
+                crate::store::display_path(&self.testing.join("browsers")),
+            );
+            variables.insert("PLAYWRIGHT_SKIP_BROWSER_GC".into(), "1".into());
+            variables.insert(
+                "npm_config_cache".into(),
+                crate::store::display_path(&self.testing.join("npm-cache")),
+            );
+        }
         #[cfg(windows)]
         variables.append(&mut kit.variables);
         for (id, requirement) in requirements.clone() {
@@ -757,6 +1014,16 @@ impl Registry {
                     .and_then(|rustc| self.discover(&id, &requirement, rustc.executable.parent())),
                 "node" => node.clone(),
                 "npm" => node.as_ref().and_then(|node| self.npm(node, &requirement)),
+                "python" => python.clone(),
+                "pip" => python.as_ref().and_then(|python| self.pip(python)),
+                "eslint" | "playwright" | "vitest" => self.javascript_tool(
+                    &repository,
+                    revision,
+                    &inputs,
+                    &id,
+                    &requirement,
+                    node.as_ref(),
+                ),
                 "rust-src" | "llvm-tools-preview" => {
                     rustc.as_ref().and_then(|tool| rust_component(&id, tool))
                 }
@@ -791,6 +1058,14 @@ impl Registry {
         }
         #[cfg(windows)]
         tools.extend(kit.tools.into_values());
+        for tool in &mut tools {
+            tool.tier = self
+                .catalog
+                .tools
+                .get(&tool.tool)
+                .map(|tool| tool.tier)
+                .or(Some(Tier::System));
+        }
         let mut path_prepend = Vec::new();
         // Cargo and rustc must come from the same bin directory and precede other PATH entries.
         for tool in &tools {
@@ -810,7 +1085,7 @@ impl Registry {
         let additional_tools: BTreeSet<_> = additional_tools.iter().cloned().collect();
         let fingerprint = digest(&serde_json::to_vec(&(
             &repository,
-            id,
+            &id,
             revision,
             verification,
             &additional_tools,
@@ -824,7 +1099,7 @@ impl Registry {
             Environment {
                 schema: 1,
                 repository,
-                repository_id: id.map(str::to_owned),
+                repository_id: id,
                 revision: revision.map(str::to_owned),
                 verification,
                 additional_tools,
@@ -869,15 +1144,16 @@ impl Registry {
                         .map(|path| (path, "configured".into(), None)),
                 );
             }
-            let managed = self.managed.join("packages").join(id);
-            let old = self.root.path().join("packages").join(id);
-            let candidates = directories(&managed).into_iter().rev().chain(
-                (old != managed)
-                    .then(|| directories(&old))
-                    .into_iter()
-                    .flatten()
-                    .rev(),
-            );
+            let preferred = self.package_store(id);
+            let mut seen_roots = BTreeSet::new();
+            let candidates = [preferred, self.managed_path(), self.root.path()]
+                .into_iter()
+                .filter(|path| seen_roots.insert(*path))
+                .flat_map(|path| {
+                    directories(&path.join("packages").join(id))
+                        .into_iter()
+                        .rev()
+                });
             for folder in candidates {
                 if folder
                     .file_name()
@@ -918,7 +1194,10 @@ impl Registry {
                     env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join(".cargo"))
                 });
                 let bootstrap = self.root.path().join("bootstrap").join("cargo");
-                for home in std::iter::once(bootstrap).chain(home.filter(|home| home.is_absolute()))
+                let managed = self.development.join("rust/cargo");
+                for home in [managed, bootstrap]
+                    .into_iter()
+                    .chain(home.filter(|home| home.is_absolute()))
                 {
                     paths.push((home.join("bin").join(&executable), "rustup".into(), None));
                 }
@@ -927,8 +1206,12 @@ impl Registry {
                 let home = env::var_os("RUSTUP_HOME").map(PathBuf::from).or_else(|| {
                     env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join(".rustup"))
                 });
-                let homes = std::iter::once(self.root.path().join("bootstrap").join("rustup"))
-                    .chain(home.filter(|home| home.is_absolute()));
+                let homes = [
+                    self.development.join("rust/rustup"),
+                    self.root.path().join("bootstrap/rustup"),
+                ]
+                .into_iter()
+                .chain(home.filter(|home| home.is_absolute()));
                 for home in homes {
                     for installed in directories(&home.join("toolchains")).into_iter().rev() {
                         let name = installed.file_name()?.to_string_lossy();
@@ -985,6 +1268,7 @@ impl Registry {
                     version,
                     sha256,
                     source,
+                    tier: Some(tool.tier),
                     package_sha256: expected.and_then(|(_, package)| package),
                     entrypoints: BTreeMap::new(),
                 })
@@ -997,6 +1281,250 @@ impl Registry {
                     best
                 }
             })
+    }
+
+    pub(crate) fn web_root(&self, inputs: &BTreeMap<String, String>, id: &str) -> Option<PathBuf> {
+        let key = digest(
+            format!(
+                "{}:{}",
+                inputs.get("package.json")?,
+                inputs.get("package-lock.json")?
+            )
+            .as_bytes(),
+        );
+        Some(self.testing.join("web").join(key).join(id))
+    }
+
+    pub(crate) fn web_package(id: &str) -> Option<(&'static str, &'static str)> {
+        match id {
+            "eslint" => Some(("eslint", "bin/eslint.js")),
+            "playwright" => Some(("playwright", "cli.js")),
+            "vitest" => Some(("vitest", "vitest.mjs")),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn web_version(
+        &self,
+        repository: &Path,
+        revision: Option<&str>,
+        id: &str,
+        inputs: &BTreeMap<String, String>,
+    ) -> Result<Option<String>> {
+        let Some((name, _)) = Self::web_package(id) else {
+            return Ok(None);
+        };
+        let Some((_, lock)) = self.web_inputs(repository, revision, inputs)? else {
+            return Ok(None);
+        };
+        let lock: serde_json::Value = serde_json::from_slice(&lock)?;
+        Ok(lock["packages"][format!("node_modules/{name}")]["version"]
+            .as_str()
+            .filter(|v| version_tuple(v).is_some())
+            .map(str::to_owned))
+    }
+
+    pub(crate) fn web_inputs(
+        &self,
+        repository: &Path,
+        revision: Option<&str>,
+        inputs: &BTreeMap<String, String>,
+    ) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
+        if !inputs.contains_key("package.json") || !inputs.contains_key("package-lock.json") {
+            return Ok(None);
+        }
+        let source = if let Some(revision) = revision {
+            let git = self
+                .discover("git", &Requirement::default(), None)
+                .context("Git required for committed npm inputs")?;
+            Source::committed(
+                repository,
+                git.executable,
+                revision,
+                &["package.json", "package-lock.json"],
+            )?
+        } else {
+            Source::working_tree(repository)
+        };
+        let read = |name: &str| -> Result<Vec<u8>> {
+            let text = source
+                .read(name)?
+                .context("Package input disappeared")?
+                .into_bytes();
+            ensure!(
+                digest(&text) == inputs[name],
+                "Package manifests changed since resolution"
+            );
+            Ok(text)
+        };
+        Ok(Some((read("package.json")?, read("package-lock.json")?)))
+    }
+
+    pub(crate) fn web_proof(root: &Path, id: &str) -> Option<BTreeMap<PathBuf, String>> {
+        let (name, entry) = Self::web_package(id)?;
+        let relative = PathBuf::from("node_modules").join(name);
+        [relative.join("package.json"), relative.join(entry)]
+            .into_iter()
+            .map(|key| {
+                let file = root.join(&key).canonicalize().ok()?;
+                file.starts_with(root)
+                    .then_some((key, file_digest(&file).ok()?))
+            })
+            .collect()
+    }
+
+    pub(crate) fn browser_files(&self, modules: &Path) -> Option<BTreeMap<PathBuf, String>> {
+        let manifest = modules.join("playwright-core/browsers.json");
+        let metadata: serde_json::Value = read_json(&manifest).ok()??;
+        let mut proof = BTreeMap::from([(manifest.clone(), file_digest(&manifest).ok()?)]);
+        for (browser, variants) in [
+            (
+                "chromium",
+                &["chrome-win64/chrome.exe", "chrome-win/chrome.exe"][..],
+            ),
+            (
+                "chromium-headless-shell",
+                &[
+                    "chrome-headless-shell-win64/chrome-headless-shell.exe",
+                    "chrome-headless-shell-win64/headless_shell.exe",
+                ][..],
+            ),
+        ] {
+            let revision = metadata["browsers"]
+                .as_array()?
+                .iter()
+                .find(|item| item["name"] == browser)?["revision"]
+                .as_str()?;
+            if revision.is_empty() || !revision.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            let directory = self
+                .testing
+                .join("browsers")
+                .join(format!("{}-{revision}", browser.replace('-', "_")));
+            if !directory.join("INSTALLATION_COMPLETE").is_file() {
+                return None;
+            }
+            let path = variants
+                .iter()
+                .map(|file| directory.join(file))
+                .find(|file| file.is_file())?
+                .canonicalize()
+                .ok()?;
+            if !path.starts_with(&directory) {
+                return None;
+            }
+            proof.insert(path.clone(), file_digest(&path).ok()?);
+        }
+        Some(proof)
+    }
+
+    fn javascript_tool(
+        &self,
+        repository: &Path,
+        revision: Option<&str>,
+        inputs: &BTreeMap<String, String>,
+        id: &str,
+        requirement: &Requirement,
+        node: Option<&Identity>,
+    ) -> Option<Identity> {
+        let node = node?;
+        let (name, file) = Self::web_package(id)?;
+        let expected = self.web_version(repository, revision, id, inputs).ok()??;
+        if !requirement.accepts(&expected) {
+            return None;
+        }
+        let shared = self.web_root(inputs, id)?;
+        let mut roots = vec![shared.clone()];
+        if revision.is_none() {
+            roots.push(repository.to_path_buf());
+        }
+        for root in roots {
+            if root == shared {
+                let receipt =
+                    read_json::<BTreeMap<PathBuf, String>>(&root.join("package-proof.json"))
+                        .ok()
+                        .flatten();
+                if receipt.is_none() || receipt != Self::web_proof(&root, id) {
+                    continue;
+                }
+            }
+            let modules = root.join("node_modules");
+            let package = modules.join(name);
+            let manifest = package.join("package.json");
+            let Some(metadata) = read_json::<serde_json::Value>(&manifest).ok().flatten() else {
+                continue;
+            };
+            if metadata["version"] != expected {
+                continue;
+            }
+            let Ok(entry) = package.join(file).canonicalize() else {
+                continue;
+            };
+            if !entry.starts_with(&package) {
+                continue;
+            }
+            let mut entrypoints = BTreeMap::from([
+                (entry.clone(), file_digest(&entry).ok()?),
+                (manifest.clone(), file_digest(&manifest).ok()?),
+            ]);
+            if id == "playwright" {
+                let proof = self.browser_files(&modules)?;
+                let receipt = read_json::<BTreeMap<PathBuf, String>>(
+                    &self.web_root(inputs, id)?.join("browser-proof.json"),
+                )
+                .ok()??;
+                if receipt != proof {
+                    return None;
+                }
+                entrypoints.extend(proof);
+            }
+            return Some(Identity {
+                tool: id.into(),
+                executable: node.executable.clone(),
+                version: expected,
+                sha256: node.sha256.clone(),
+                source: "npm_lock".into(),
+                tier: Some(Tier::Testing),
+                package_sha256: inputs.get("package-lock.json").cloned(),
+                entrypoints,
+            });
+        }
+        None
+    }
+
+    fn pip(&self, python: &Identity) -> Option<Identity> {
+        let output = capture(
+            Command::new(&python.executable).args(["-I", "-m", "pip", "--version"]),
+            4096,
+        )
+        .ok()?;
+        let text = std::str::from_utf8(&output)
+            .ok()?
+            .trim()
+            .strip_prefix("pip ")?;
+        let (version, module) = text.split_once(" from ")?;
+        let path = PathBuf::from(module.rsplit_once(" (python ")?.0)
+            .canonicalize()
+            .ok()?;
+        if !path.starts_with(python.executable.parent()?) || version_tuple(version).is_none() {
+            return None;
+        }
+        let main = path.join("__main__.py");
+        let code = path.join("__init__.py");
+        Some(Identity {
+            tool: "pip".into(),
+            executable: python.executable.clone(),
+            version: version.into(),
+            source: "python_distribution".into(),
+            tier: Some(Tier::Development),
+            sha256: python.sha256.clone(),
+            package_sha256: python.package_sha256.clone(),
+            entrypoints: BTreeMap::from([
+                (main.clone(), file_digest(&main).ok()?),
+                (code.clone(), file_digest(&code).ok()?),
+            ]),
+        })
     }
 
     fn npm(&self, node: &Identity, requirement: &Requirement) -> Option<Identity> {
@@ -1028,6 +1556,7 @@ impl Registry {
             sha256: file_digest(&wrapper).ok()?,
             executable: wrapper,
             source: "node_distribution".into(),
+            tier: Some(Tier::Development),
             package_sha256: node.package_sha256.clone(),
             entrypoints: BTreeMap::from([(cli.clone(), file_digest(&cli).ok()?)]),
         })
@@ -1119,6 +1648,7 @@ fn rust_component(id: &str, rustc: &Identity) -> Option<Identity> {
         version: rustc.version.clone(),
         sha256: file_digest(&component).ok()?,
         source: "rust_component".into(),
+        tier: None,
         package_sha256: None,
         entrypoints: BTreeMap::new(),
     })
@@ -1166,7 +1696,7 @@ fn directories(root: &Path) -> Vec<PathBuf> {
     paths
 }
 
-pub(crate) fn version_tuple(value: &str) -> Option<(u64, u64, u64)> {
+pub(crate) fn version_tuple(value: &str) -> Option<ToolVersion> {
     let numbers = value.trim().split(['-', '+']).next()?;
     let mut parts = numbers.split('.');
     let version = (
@@ -1277,13 +1807,21 @@ mod tests {
     }
 
     #[test]
+    fn python_constraints_preserve_upper_and_lower_bounds() {
+        assert!(python_spec_matches(">=3.13,<3.15,!=3.14.4", (3, 14, 5)));
+        assert!(!python_spec_matches(">=3.13,<3.15,!=3.14.4", (3, 14, 4)));
+        assert!(!python_spec_matches(">=3.13,<3.15", (3, 15, 0)));
+        assert!(python_clauses("not-a-version").is_none());
+    }
+
+    #[test]
     fn accepts_only_canonical_repository_metadata() {
         assert_eq!(
-            repository_id("git@github.com:CIRNETLAB/cirnet-cli.git"),
+            repository_id("git@github.com:CIRNETLAB/cirnet-cli.git").as_deref(),
             Some("cirnet-cli")
         );
         assert_eq!(
-            repository_id("https://github.com/cirnetlab/cirnet-interface"),
+            repository_id("https://github.com/cirnetlab/cirnet-interface").as_deref(),
             Some("cirnet-interface")
         );
         assert_eq!(

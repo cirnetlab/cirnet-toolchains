@@ -63,5 +63,71 @@
         "executable": "cmake-4.4.2-windows-x86_64/bin/cmake.exe"
       }
     }
+  ],
+  "python": [
+    {
+      "version": "3.14.5",
+      "source": {
+        "provider": "portable_zip",
+        "artifact": {
+          "url": "https://www.python.org/ftp/python/3.14.5/python-3.14.5-amd64.zip",
+          "sha256": "c66c6e75aba5cc0434541089127557010da2af9f6ef653abc14bdb694fdf3594"
+        },
+        "executable": "python.exe"
+      }
+    }
+  ],
+  "cargo-llvm-cov": [
+    {
+      "version": "0.9.4",
+      "source": {
+        "provider": "portable_zip",
+        "artifact": {
+          "url": "https://github.com/taiki-e/cargo-llvm-cov/releases/download/v0.9.4/cargo-llvm-cov-x86_64-pc-windows-msvc.zip",
+          "sha256": "dd6d75f0819ff6249a023d01d346fd82abe945ecee5157081ac6b326de6449e2"
+        },
+        "executable": "cargo-llvm-cov.exe"
+      }
+    }
+  ],
+  "cargo-audit": [
+    {
+      "version": "0.23.0",
+      "source": {
+        "provider": "portable_zip",
+        "artifact": {
+          "url": "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/cargo-audit-x86_64-pc-windows-msvc-v0.23.0.zip",
+          "sha256": "aafeb61206730029601a72e669a12231f8674427e6248d02f6cb382cb36d56b4"
+        },
+        "executable": "cargo-audit-x86_64-pc-windows-msvc-v0.23.0/cargo-audit.exe"
+      }
+    }
+  ],
+  "clang": [
+    {
+      "version": "22.1.8",
+      "source": {
+        "provider": "official_tar",
+        "artifact": {
+          "url": "https://github.com/llvm/llvm-project/releases/download/llvmorg-22.1.8/clang%2Bllvm-22.1.8-x86_64-pc-windows-msvc.tar.xz",
+          "sha256": "d96c2cc1736f4eb7fa43cb9bbdf56d93551a9ae0a9aadb9c99c3c3b2b712a234"
+        },
+        "executable": "bin/clang.exe"
+      }
+    }
+  ],
+  "qt": [
+    {
+      "version": "6.11.2",
+      "source": {
+        "provider": "qt_online",
+        "artifact": {
+          "url": "https://download.qt.io/official_releases/online_installers/qt-online-installer-windows-x64-online.exe",
+          "sha256": "f6477da847c7241f674e3d96c72f6f92a6086e6dffcef59e86771e314c93ddd5"
+        },
+        "installer_version": "4.11.1",
+        "component": "qt.qt6.6112.win64_msvc2022_64"
+      }
+    }
   ]
 }

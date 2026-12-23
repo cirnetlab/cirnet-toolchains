@@ -32,6 +32,22 @@ pub enum Action {
     Inventory {
         repository: Option<PathBuf>,
     },
+    TierInventory {
+        tier: Option<crate::registry::Tier>,
+    },
+    Storage {
+        development_root: Option<PathBuf>,
+        testing_root: Option<PathBuf>,
+    },
+    Workspace {
+        root: PathBuf,
+        #[serde(default)]
+        repositories: Vec<PathBuf>,
+        #[serde(default)]
+        preview: bool,
+        #[serde(default)]
+        offline: bool,
+    },
     Resolve {
         repository: PathBuf,
         #[serde(default)]

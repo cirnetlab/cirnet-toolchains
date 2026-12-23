@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Separate development and testing tool storage, provision reviewed providers by tier, and recover retained testing packages from new service state.
+- Discover CIRNETLAB workspace checkouts and provision independent repository profiles, including explicit tool requirements for external projects.
+
 - Identify an authenticated background service by executable hash and replace a different build only after its job queue is idle.
 - Bind provisioning and recovery to the selected revision, workload and auxiliary tools. Report owner prerequisites with a partial environment lock after completing independent steps.
 

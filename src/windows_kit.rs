@@ -18,7 +18,11 @@ pub(crate) struct Kit {
 }
 
 impl Kit {
-    pub(crate) fn detect(qt: Option<&Requirement>, existing: Option<&Path>) -> Self {
+    pub(crate) fn detect(
+        qt: Option<&Requirement>,
+        existing: Option<&Path>,
+        managed: Option<Identity>,
+    ) -> Self {
         let mut kit = Self::default();
         let program_files = env::var_os("ProgramFiles(x86)").map(PathBuf::from);
         if let Some(program_files) = &program_files {
@@ -26,7 +30,7 @@ impl Kit {
             kit.sdk(program_files);
         }
         if let Some(qt) = qt {
-            kit.qt(qt, existing);
+            kit.qt(qt, existing, managed);
         }
         kit
     }
@@ -84,6 +88,9 @@ impl Kit {
         };
         self.tools.insert("msvc", cl);
         self.tools.insert("msvc-link", link);
+        if let Some(nmake) = identity("msvc-nmake", &bin.join("nmake.exe"), version) {
+            self.tools.insert("msvc-nmake", nmake);
+        }
         self.paths.push(bin);
         self.append_path("INCLUDE", toolset.join("include"));
         self.append_path("LIB", toolset.join("lib/x64"));
@@ -137,10 +144,18 @@ impl Kit {
         }
     }
 
-    fn qt(&mut self, requirement: &Requirement, existing: Option<&Path>) {
-        let mut candidates: Vec<PathBuf> = env::var_os("QTDIR")
+    fn qt(
+        &mut self,
+        requirement: &Requirement,
+        existing: Option<&Path>,
+        managed: Option<Identity>,
+    ) {
+        let mut candidates: Vec<PathBuf> = managed
+            .as_ref()
+            .and_then(|tool| tool.executable.parent()?.parent())
             .map(PathBuf::from)
             .into_iter()
+            .chain(env::var_os("QTDIR").map(PathBuf::from))
             .collect();
         let roots = existing.map(|p| p.join("qt")).into_iter().chain(
             env::var_os("SystemDrive")
@@ -186,9 +201,19 @@ impl Kit {
                 continue;
             }
             let bin = kit.join("bin");
-            let Some(tool) = identity("qt", &bin.join("qmake.exe"), version) else {
+            let Some(mut tool) = identity("qt", &bin.join("qmake.exe"), version) else {
                 continue;
             };
+            let deploy = bin.join("windeployqt.exe");
+            let Ok(deploy_digest) = file_digest(&deploy) else {
+                continue;
+            };
+            if let Some(selected) = &managed
+                && selected.executable == tool.executable
+            {
+                tool = selected.clone();
+            }
+            tool.entrypoints.insert(deploy, deploy_digest);
             self.tools.insert("qt", tool);
             self.paths.push(bin);
             self.set_path("Qt6_DIR", cmake.join("Qt6"));
@@ -248,6 +273,7 @@ fn identity(tool: &str, path: &Path, version: &str) -> Option<Identity> {
         sha256: file_digest(&executable).ok()?,
         executable,
         source: "windows_kit".into(),
+        tier: None,
         package_sha256: None,
         entrypoints: BTreeMap::new(),
     })

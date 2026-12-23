@@ -59,6 +59,20 @@ enum Provider {
         artifact: Artifact,
         arguments: Vec<String>,
     },
+    OfficialTar {
+        artifact: Artifact,
+        executable: PathBuf,
+    },
+    QtOnline {
+        artifact: Artifact,
+        installer_version: String,
+        component: String,
+    },
+    Rustup {
+        artifact: Artifact,
+        component: Option<String>,
+    },
+    NpmLock,
     Winget {
         package_id: String,
     },
@@ -86,9 +100,42 @@ impl Package {
             Provider::PortableZip {
                 artifact,
                 executable,
+            }
+            | Provider::OfficialTar {
+                artifact,
+                executable,
             } => {
                 validate_artifact(artifact)?;
                 validate_executable(executable)?;
+            }
+            Provider::QtOnline {
+                artifact,
+                installer_version,
+                component,
+            } => {
+                validate_artifact(artifact)?;
+                ensure!(
+                    version_tuple(installer_version).is_some()
+                        && component
+                            == &format!(
+                                "qt.qt6.{}.win64_msvc2022_64",
+                                self.version.replace('.', "")
+                            ),
+                    "Invalid Qt SDK selection"
+                );
+            }
+            Provider::Rustup {
+                artifact,
+                component,
+            } => {
+                validate_artifact(artifact)?;
+                ensure!(
+                    component.as_deref().is_none_or(|c| matches!(
+                        c,
+                        "rustfmt" | "clippy" | "rust-src" | "llvm-tools-preview"
+                    )),
+                    "Unsupported Rustup component"
+                );
             }
             Provider::OfficialInstaller {
                 artifact,
@@ -119,6 +166,9 @@ impl Package {
                 );
                 validate_executable(executable)?;
             }
+            Provider::NpmLock => {
+                bail!("The npm_lock provider is selected from a repository lockfile")
+            }
             Provider::Manual { instruction } => ensure!(
                 !instruction.trim().is_empty(),
                 "Manual instruction is empty"
@@ -140,6 +190,7 @@ impl Package {
         matches!(
             self.provider,
             Provider::OfficialInstaller { .. }
+                | Provider::QtOnline { .. }
                 | Provider::Winget { .. }
                 | Provider::CargoSource { .. }
         )
@@ -232,7 +283,7 @@ pub(crate) fn preview(
             .tools
             .iter()
             .find(|identity| identity.tool == tool);
-        let package = registry
+        let mut package = registry
             .config
             .packages
             .get(&tool)
@@ -240,11 +291,51 @@ pub(crate) fn preview(
             .flatten()
             .filter(|package| requirement.accepts(&package.version))
             .max_by_key(|package| version_tuple(&package.version))
-            .cloned();
+            .cloned()
+            .or_else(|| rust_package(&tool, &requirement, &environment, &steps));
+        if package.is_none()
+            && Registry::web_package(&tool).is_some()
+            && let Some(version) = registry.web_version(
+                &environment.repository,
+                environment.revision.as_deref(),
+                &tool,
+                &environment.inputs,
+            )?
+        {
+            package = Some(Package {
+                version,
+                provider: Provider::NpmLock,
+            });
+        }
         let (mut disposition, mut package) = match (installed, package) {
             (Some(_), _) if operation == Operation::Verify => ("verify", None),
             (None, _) if operation == Operation::Verify => ("missing", None),
             (None, _) if tool == "npm" && node_will_install => ("bundled", None),
+            (None, _)
+                if tool == "cargo"
+                    && steps
+                        .iter()
+                        .any(|step| step.tool == "rustc" && step.disposition == "install") =>
+            {
+                ("bundled", None)
+            }
+            (None, _)
+                if tool == "pip"
+                    && steps
+                        .iter()
+                        .any(|step| step.tool == "python" && step.disposition == "install") =>
+            {
+                ("bundled", None)
+            }
+            (None, Some(package))
+                if offline
+                    && matches!(
+                        package.provider,
+                        Provider::Rustup { .. } | Provider::QtOnline { .. }
+                    ) =>
+            {
+                ("offline", Some(package))
+            }
             (Some(identity), Some(package))
                 if operation == Operation::Update
                     && version_tuple(&package.version) > version_tuple(&identity.version) =>
@@ -271,13 +362,18 @@ pub(crate) fn preview(
             .filter(|dependency| {
                 steps.iter().any(|step| {
                     step.tool == **dependency
-                        && matches!(step.disposition, "manual" | "missing" | "blocked")
+                        && matches!(
+                            step.disposition,
+                            "manual" | "missing" | "blocked" | "offline"
+                        )
                 })
             })
             .cloned()
             .collect();
-        if matches!(disposition, "install" | "bundled" | "manual" | "missing")
-            && !blocked_by.is_empty()
+        if matches!(
+            disposition,
+            "install" | "bundled" | "manual" | "missing" | "offline"
+        ) && !blocked_by.is_empty()
         {
             disposition = "blocked";
             package = None;
@@ -288,9 +384,12 @@ pub(crate) fn preview(
         ) {
             ("manual", Some(Provider::Manual { instruction })) => Some(instruction.clone()),
             ("manual" | "missing", _) => Some(owner_action(&tool).into()),
+            ("offline", _) => {
+                Some("An already installed compatible kit is required in offline mode.".into())
+            }
             _ => None,
         };
-        if disposition == "manual" {
+        if matches!(disposition, "manual" | "offline") {
             package = None;
         }
         let requires_approval = package.as_ref().is_some_and(Package::requires_approval);
@@ -306,7 +405,7 @@ pub(crate) fn preview(
     }
     let fingerprint = digest(&serde_json::to_vec(&(
         &environment.fingerprint,
-        registry.managed_path(),
+        registry.stores(),
         operation,
         offline,
         &steps,
@@ -320,6 +419,63 @@ pub(crate) fn preview(
     })
 }
 
+fn rust_package(
+    tool: &str,
+    requirement: &Requirement,
+    environment: &Environment,
+    steps: &[Step],
+) -> Option<Package> {
+    let component = match tool {
+        "rustc" | "rustup" => None,
+        "cargo-clippy" => Some("clippy"),
+        "rustfmt" | "rust-src" | "llvm-tools-preview" => Some(tool),
+        _ => return None,
+    };
+    let pin: serde_json::Value =
+        serde_json::from_str(include_str!("../registry/bootstrap.json")).ok()?;
+    let artifact = Artifact {
+        url: pin["rustup"]["url"].as_str()?.into(),
+        sha256: pin["rustup"]["sha256"].as_str()?.into(),
+    };
+    let selected = if tool == "rustup" {
+        pin["rustup"]["version"].as_str()?
+    } else {
+        requirement
+            .exact
+            .as_deref()
+            .or_else(|| {
+                environment
+                    .tools
+                    .iter()
+                    .find(|t| t.tool == "rustc")
+                    .map(|t| t.version.as_str())
+            })
+            .or_else(|| {
+                steps
+                    .iter()
+                    .find(|s| s.tool == "rustc")
+                    .and_then(|s| s.package.as_ref())
+                    .map(|p| p.version.as_str())
+            })
+            .unwrap_or(pin["rust_version"].as_str()?)
+    };
+    if tool == "rustc" && !requirement.accepts(selected) {
+        return None;
+    }
+    if selected.split('.').count() != 3
+        || !selected.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        return None;
+    }
+    Some(Package {
+        version: selected.into(),
+        provider: Provider::Rustup {
+            artifact,
+            component: component.map(str::to_owned),
+        },
+    })
+}
+
 fn owner_action(tool: &str) -> &'static str {
     match tool {
         "msvc" => "Install the Visual Studio 2022 x64 C++ Build Tools workload.",
@@ -329,6 +485,7 @@ fn owner_action(tool: &str) -> &'static str {
         "qt" => {
             "Configure QTDIR for a compatible MSVC x64 Qt kit with Widgets, Concurrent and Test."
         }
+        "pip" => "Use a compatible Python runtime that includes pip.",
         "rustc" | "cargo" => "Install the repository's pinned x64 MSVC Rust toolchain with rustup.",
         "rust-src" | "llvm-tools-preview" | "rustfmt" | "cargo-clippy" => {
             "Install the requested component into the selected Rust toolchain."
@@ -369,7 +526,18 @@ pub(crate) fn execute(
             writeln!(log, "pending {}: {reason}", step.tool)?;
             pending.insert(step.tool.clone(), reason);
         } else if let Some(package) = &step.package {
-            install(root, registry, &step.tool, package, plan.offline, stop, log)?;
+            if matches!(package.provider, Provider::NpmLock) {
+                install_web(
+                    registry,
+                    &plan.environment,
+                    &step.tool,
+                    plan.offline,
+                    stop,
+                    log,
+                )?;
+            } else {
+                install(root, registry, &step.tool, package, plan.offline, stop, log)?;
+            }
         }
     }
     checkpoint(stop)?;
@@ -403,7 +571,13 @@ pub(crate) fn execute(
         {
             ensure!(
                 resolved.tools.iter().any(|tool| tool.tool == step.tool
-                    && package.matches_version(&step.tool, &tool.version)),
+                    && (matches!(
+                        package.provider,
+                        Provider::Rustup {
+                            component: Some(_),
+                            ..
+                        }
+                    ) || package.matches_version(&step.tool, &tool.version))),
                 "Provider did not make the selected {} {} visible",
                 step.tool,
                 package.version
@@ -424,7 +598,8 @@ fn install(
     stop: &AtomicBool,
     log: &mut File,
 ) -> Result<()> {
-    let base = registry.managed_path().join("packages").join(tool);
+    let store = registry.package_store(tool);
+    let base = store.join("packages").join(tool);
     fs::create_dir_all(&base)?;
     let stage = tempfile::Builder::new()
         .prefix("staging-")
@@ -434,16 +609,104 @@ fn install(
             artifact,
             executable,
         } => {
-            let archive = cache(
-                registry.managed_path(),
-                root.path(),
-                artifact,
-                offline,
+            let archive = cache(store, root.path(), artifact, offline, stop, log)?;
+            extract(&archive, stage.path(), stop)?;
+            (executable, "portable_zip", Some(artifact.sha256.clone()))
+        }
+        Provider::OfficialTar {
+            artifact,
+            executable,
+        } => {
+            let archive = cache(store, root.path(), artifact, offline, stop, log)?;
+            run(
+                Command::new(system_tool("tar.exe")?)
+                    .current_dir(stage.path())
+                    .arg("-xf")
+                    .arg(archive)
+                    .arg("--strip-components=1")
+                    .arg("-C")
+                    .arg(stage.path()),
+                stop,
+                SOURCE_TIMEOUT,
+                log,
+            )?;
+            (executable, "official_tar", Some(artifact.sha256.clone()))
+        }
+        Provider::QtOnline {
+            artifact,
+            installer_version,
+            component,
+        } => {
+            ensure!(!offline, "Qt Online Installer requires network access");
+            let installer = cache(store, root.path(), artifact, false, stop, log)?;
+            let exe = stage
+                .path()
+                .join(format!("qt-online-{installer_version}.exe"));
+            fs::copy(installer, &exe)?;
+            ensure!(
+                file_digest(&exe)? == artifact.sha256,
+                "Qt installer bytes changed"
+            );
+            let powershell = system_tool("WindowsPowerShell/v1.0/powershell.exe")?;
+            let verify = "$s=Get-AuthenticodeSignature -LiteralPath $env:CIRNET_QT_INSTALLER; if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notlike 'CN=The QT Company Oy,*') { exit 1 }";
+            run(
+                Command::new(powershell)
+                    .current_dir(stage.path())
+                    .args(["-NoProfile", "-NonInteractive", "-Command", verify])
+                    .env("CIRNET_QT_INSTALLER", &exe),
+                stop,
+                Duration::from_secs(45),
+                log,
+            )
+            .context("Qt installer Authenticode verification failed")?;
+            let destination = base.join(format!(
+                "install-{:016x}",
+                SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+            ));
+            run(
+                Command::new(exe)
+                    .current_dir(stage.path())
+                    .arg("--root")
+                    .arg(&destination)
+                    .args([
+                        "--accept-licenses",
+                        "--confirm-command",
+                        "install",
+                        component,
+                    ]),
+                stop,
+                SOURCE_TIMEOUT,
+                log,
+            )?;
+            let relative = PathBuf::from(&package.version).join("msvc2022_64/bin/qmake.exe");
+            finish_install(
+                registry,
+                tool,
+                package,
+                &destination,
+                &relative,
+                "qt_online",
+                Some(artifact.sha256.clone()),
                 stop,
                 log,
             )?;
-            extract(&archive, stage.path(), stop)?;
-            (executable, "portable_zip", Some(artifact.sha256.clone()))
+            return Ok(());
+        }
+        Provider::Rustup {
+            artifact,
+            component,
+        } => {
+            return install_rustup(
+                root,
+                registry,
+                tool,
+                &package.version,
+                artifact,
+                component.as_deref(),
+                offline,
+                stop,
+                log,
+            );
         }
         Provider::CargoSource {
             source,
@@ -487,14 +750,7 @@ fn install(
             artifact,
             arguments,
         } => {
-            let installer = cache(
-                registry.managed_path(),
-                root.path(),
-                artifact,
-                offline,
-                stop,
-                log,
-            )?;
+            let installer = cache(store, root.path(), artifact, offline, stop, log)?;
             let path = stage.path().join("installer.exe");
             fs::copy(installer, &path)?;
             ensure!(
@@ -538,6 +794,7 @@ fn install(
             )?;
             return Ok(());
         }
+        Provider::NpmLock => bail!("Repository-scoped provider requires its environment"),
         Provider::Manual { .. } => bail!("Manual prerequisites require operator action"),
     };
     checkpoint(stop)?;
@@ -554,10 +811,27 @@ fn install(
     let generation = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     let installed = base.join(format!("install-{generation:016x}-{suffix}"));
     fs::rename(stage.path(), &installed)?;
+    finish_install(
+        registry, tool, package, &installed, executable, provider, sha256, stop, log,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_install(
+    registry: &Registry,
+    tool: &str,
+    package: &Package,
+    installed: &Path,
+    executable: &Path,
+    provider: &str,
+    sha256: Option<String>,
+    stop: &AtomicBool,
+    log: &mut File,
+) -> Result<()> {
     // A generation becomes discoverable only after its executable runs at the final path.
     let binary = installed.join(executable);
     ensure!(
-        binary.canonicalize()?.starts_with(&installed),
+        binary.canonicalize()?.starts_with(installed),
         "Executable escaped its installation directory"
     );
     let found = registry
@@ -568,6 +842,23 @@ fn install(
         "Expected {} but provider reported {found}",
         package.version
     );
+    if tool == "python"
+        && !installed
+            .join("Lib/site-packages/pip/__main__.py")
+            .is_file()
+    {
+        run(
+            Command::new(&binary).current_dir(installed).args([
+                "-I",
+                "-m",
+                "ensurepip",
+                "--default-pip",
+            ]),
+            stop,
+            SOURCE_TIMEOUT,
+            log,
+        )?;
+    }
     let mut entrypoints = std::collections::BTreeMap::new();
     if tool == "node" {
         let bin = executable
@@ -582,18 +873,41 @@ fn install(
             let path = installed.join(&relative);
             if path.is_file() {
                 ensure!(
-                    path.canonicalize()?.starts_with(&installed),
+                    path.canonicalize()?.starts_with(installed),
                     "Node entry point escaped its package"
                 );
                 entrypoints.insert(relative, file_digest(&path)?);
             }
         }
     }
+    if tool == "python" {
+        for name in [
+            "Lib/site-packages/pip/__main__.py",
+            "Lib/site-packages/pip/__init__.py",
+        ] {
+            let relative = PathBuf::from(name);
+            let path = installed.join(&relative).canonicalize()?;
+            ensure!(
+                path.starts_with(installed),
+                "Bundled pip entry point escaped its package"
+            );
+            entrypoints.insert(relative, file_digest(&path)?);
+        }
+    }
+    if tool == "qt" {
+        let relative = executable.with_file_name("windeployqt.exe");
+        let path = installed.join(&relative).canonicalize()?;
+        ensure!(
+            path.starts_with(installed),
+            "Qt deployment tool escaped its package"
+        );
+        entrypoints.insert(relative, file_digest(&path)?);
+    }
     let receipt = Receipt {
         schema: 1,
         tool: tool.into(),
         version: found,
-        executable: executable.clone(),
+        executable: executable.to_owned(),
         executable_sha256: file_digest(&binary)?,
         provider: provider.into(),
         package_sha256: sha256,
@@ -602,6 +916,266 @@ fn install(
     checkpoint(stop)?;
     write_json(&installed.join("receipt.json"), &receipt)?;
     Ok(())
+}
+
+fn install_web(
+    registry: &Registry,
+    selected: &Environment,
+    id: &str,
+    offline: bool,
+    stop: &AtomicBool,
+    log: &mut File,
+) -> Result<()> {
+    let target = registry
+        .web_root(&selected.inputs, id)
+        .context("npm provisioning requires a package-lock.json")?;
+    let environment = registry.resolve_with(
+        &selected.repository,
+        selected.revision.as_deref(),
+        false,
+        &["npm".into()],
+    )?;
+    let npm = environment
+        .tools
+        .iter()
+        .find(|tool| tool.tool == "npm")
+        .context("A resolved npm is required")?;
+    let node = environment
+        .tools
+        .iter()
+        .find(|tool| tool.tool == "node")
+        .context("A resolved Node is required")?;
+    let cli = npm
+        .entrypoints
+        .keys()
+        .find(|path| path.file_name().is_some_and(|name| name == "npm-cli.js"))
+        .context("The npm CLI identity is missing")?;
+    if !target.is_dir() {
+        let (_, lock) = registry
+            .web_inputs(
+                &selected.repository,
+                selected.revision.as_deref(),
+                &selected.inputs,
+            )?
+            .context("npm package inputs are missing")?;
+        let (manifest, lock) = staged_web_lock(id, &lock)?;
+        let parent = target.parent().context("Invalid shared npm storage")?;
+        fs::create_dir_all(parent)?;
+        let stage = tempfile::tempdir_in(parent)?;
+        fs::write(stage.path().join("package.json"), manifest)?;
+        fs::write(stage.path().join("package-lock.json"), lock)?;
+        let user_config = stage.path().join("user.npmrc");
+        let global_config = stage.path().join("global.npmrc");
+        fs::write(&user_config, [])?;
+        fs::write(&global_config, [])?;
+        let mut command = Command::new(&node.executable);
+        command
+            .current_dir(stage.path())
+            .env_remove("NODE_OPTIONS")
+            .env_remove("NODE_PATH")
+            .arg(cli)
+            .args([
+                "ci",
+                "--ignore-scripts",
+                "--include=dev",
+                "--no-audit",
+                "--no-fund",
+                "--registry=https://registry.npmjs.org/",
+            ])
+            .arg("--userconfig")
+            .arg(&user_config)
+            .arg("--globalconfig")
+            .arg(&global_config)
+            .arg("--cache")
+            .arg(registry.stores()[2].join("npm-cache"));
+        if offline {
+            command.arg("--offline");
+        }
+        run(&command, stop, SOURCE_TIMEOUT, log)?;
+        let proof = Registry::web_proof(stage.path(), id)
+            .context("Installed npm entry points are missing")?;
+        write_json(&stage.path().join("package-proof.json"), &proof)?;
+        checkpoint(stop)?;
+        fs::rename(stage.path(), &target)?;
+    }
+    let receipt: std::collections::BTreeMap<PathBuf, String> =
+        crate::store::read_json(&target.join("package-proof.json"))?
+            .context("Retained npm package has no receipt")?;
+    ensure!(
+        Registry::web_proof(&target, id) == Some(receipt),
+        "Retained npm package entry points failed integrity verification"
+    );
+    if id == "playwright" {
+        let receipt = target.join("browser-proof.json");
+        let modules = target.join("node_modules");
+        if let Some(expected) = crate::store::read_json(&receipt)? {
+            ensure!(
+                registry.browser_files(&modules) == Some(expected),
+                "Retained Chromium installation failed integrity verification"
+            );
+            return Ok(());
+        }
+        ensure!(
+            !offline,
+            "Playwright Chromium assets are missing from the retained cache"
+        );
+        let cli = target.join("node_modules/playwright/cli.js");
+        let browsers = crate::store::display_path(&registry.stores()[2].join("browsers"));
+        let mut command = Command::new(&node.executable);
+        for (name, _) in std::env::vars_os().filter(|(name, _)| {
+            name.to_string_lossy()
+                .to_ascii_uppercase()
+                .starts_with("PLAYWRIGHT_")
+        }) {
+            command.env_remove(name);
+        }
+        run(
+            command
+                .current_dir(&target)
+                .env_remove("NODE_OPTIONS")
+                .env_remove("NODE_PATH")
+                .env("PLAYWRIGHT_BROWSERS_PATH", &browsers)
+                .env("PLAYWRIGHT_SKIP_BROWSER_GC", "1")
+                .arg(cli)
+                .args(["install", "chromium"]),
+            stop,
+            Duration::from_secs(300),
+            log,
+        )?;
+        let proof = registry
+            .browser_files(&modules)
+            .context("Chromium and headless shell were not installed")?;
+        write_json(&receipt, &proof)?;
+    }
+    Ok(())
+}
+
+fn staged_web_lock(id: &str, bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
+    let (name, _) = Registry::web_package(id).context("Unknown npm tool")?;
+    let metadata: serde_json::Value = serde_json::from_slice(bytes)?;
+    let mut packages = metadata["packages"]
+        .as_object()
+        .context("npm lockfile version 2 or 3 is required")?
+        .clone();
+    // Exclude owner-local artifacts and preserve the npm registry pins for the tool's graph.
+    packages.retain(|path, entry| {
+        path.starts_with("node_modules/")
+            && entry["link"] != true
+            && entry["integrity"]
+                .as_str()
+                .is_some_and(|hash| hash.starts_with("sha512-"))
+            && entry["resolved"]
+                .as_str()
+                .is_some_and(|url| url.starts_with("https://registry.npmjs.org/"))
+    });
+    let version = packages
+        .get(&format!("node_modules/{name}"))
+        .and_then(|item| item["version"].as_str())
+        .context("The selected npm tool does not have a reviewed registry and integrity pin")?;
+    let manifest = serde_json::json!({"name":"cirnet-toolchains-assets", "version":"0.0.0", "private":true, "dependencies":{name:version}});
+    packages.insert(String::new(), manifest.clone());
+    let lock = serde_json::json!({"name":"cirnet-toolchains-assets","version":"0.0.0","lockfileVersion":3,"requires":true,"packages":packages});
+    Ok((serde_json::to_vec(&manifest)?, serde_json::to_vec(&lock)?))
+}
+
+fn system_tool(name: &str) -> Result<PathBuf> {
+    let root = std::env::var_os("SystemRoot").context("SystemRoot is missing")?;
+    Ok(Root::local_path(&PathBuf::from(root))?
+        .join("System32")
+        .join(name))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn install_rustup(
+    root: &Root,
+    registry: &Registry,
+    tool: &str,
+    version: &str,
+    artifact: &Artifact,
+    component: Option<&str>,
+    offline: bool,
+    stop: &AtomicBool,
+    log: &mut File,
+) -> Result<()> {
+    ensure!(
+        !offline,
+        "Rustup provisioning needs its reviewed online distribution"
+    );
+    let store = registry.package_store("rustc");
+    let cargo_home = store.join("rust/cargo");
+    let rustup_home = store.join("rust/rustup");
+    let runner = cargo_home.join("bin/rustup.exe");
+    let configure = |command: &mut Command| {
+        command
+            .current_dir(store)
+            .env("CARGO_HOME", &cargo_home)
+            .env("RUSTUP_HOME", &rustup_home)
+            .env("RUSTUP_DIST_SERVER", "https://static.rust-lang.org")
+            .env("RUSTUP_UPDATE_ROOT", "https://static.rust-lang.org/rustup")
+            .env_remove("RUSTUP_TOOLCHAIN");
+    };
+    let identity = cargo_home.join("rustup-sha256");
+    if !runner.is_file() {
+        let cached = cache(store, root.path(), artifact, false, stop, log)?;
+        let stage = tempfile::tempdir_in(store)?;
+        let installer = stage.path().join("rustup-init.exe");
+        fs::copy(cached, &installer)?;
+        ensure!(
+            file_digest(&installer)? == artifact.sha256,
+            "Rustup installer bytes changed"
+        );
+        let mut command = Command::new(installer);
+        configure(&mut command);
+        run(
+            command.args([
+                "-y",
+                "--no-modify-path",
+                "--default-host",
+                "x86_64-pc-windows-msvc",
+                "--default-toolchain",
+                "none",
+                "--profile",
+                "minimal",
+            ]),
+            stop,
+            SOURCE_TIMEOUT,
+            log,
+        )?;
+    }
+    if !identity.is_file() {
+        ensure!(
+            file_digest(&runner)? == artifact.sha256,
+            "Rustup runner differs from the pinned installer"
+        );
+        fs::write(&identity, &artifact.sha256)?;
+    }
+    ensure!(
+        file_digest(&runner)? == artifact.sha256
+            && fs::read_to_string(&identity)? == artifact.sha256,
+        "Managed Rustup executable changed"
+    );
+    ensure!(
+        registry.probe("rustup", &runner).is_ok(),
+        "Managed Rustup is unavailable"
+    );
+    if tool == "rustup" {
+        return Ok(());
+    }
+    let target = format!("{version}-x86_64-pc-windows-msvc");
+    let mut command = Command::new(runner);
+    configure(&mut command);
+    command.args([
+        "toolchain",
+        "install",
+        &target,
+        "--profile",
+        "minimal",
+        "--no-self-update",
+    ]);
+    if let Some(component) = component {
+        command.args(["--component", component]);
+    }
+    run(&command, stop, SOURCE_TIMEOUT, log)
 }
 
 fn extract(archive: &Path, destination: &Path, stop: &AtomicBool) -> Result<()> {
@@ -894,6 +1468,25 @@ fn run(command: &Command, stop: &AtomicBool, limit: Duration, log: &mut File) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staged_npm_lock_keeps_reviewed_pins_and_excludes_owner_assets() -> Result<()> {
+        let lock = serde_json::json!({"packages":{"":{},
+            "node_modules/playwright":{"version":"1.58.2", "integrity":"sha512-test", "resolved":"https://registry.npmjs.org/playwright/-/playwright-1.58.2.tgz"},
+            "node_modules/@cirnet/contracts":{"resolved":"file:.artifacts/contracts.tgz", "integrity":"sha512-local"}
+        }});
+        let (manifest, staged) = staged_web_lock("playwright", &serde_json::to_vec(&lock)?)?;
+        let manifest: serde_json::Value = serde_json::from_slice(&manifest)?;
+        let staged: serde_json::Value = serde_json::from_slice(&staged)?;
+        assert_eq!(manifest["dependencies"]["playwright"], "1.58.2");
+        assert_eq!(
+            staged["packages"]["node_modules/playwright"]["integrity"],
+            "sha512-test"
+        );
+        assert!(staged["packages"]["node_modules/@cirnet/contracts"].is_null());
+        assert!(staged_web_lock("vitest", &serde_json::to_vec(&lock)?).is_err());
+        Ok(())
+    }
 
     #[test]
     fn cache_rejects_corruption_and_uses_verified_bytes_offline() -> Result<()> {

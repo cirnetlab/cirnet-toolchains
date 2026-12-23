@@ -125,11 +125,12 @@ impl Manager {
     pub fn dispatch(self: &Arc<Self>, action: Action) -> Result<Value> {
         match action {
             Action::Status {} => {
+                let registry = self.registry()?;
                 let state = self.state.lock().unwrap();
                 Ok(json!({"pid": std::process::id(), "root": self.root.path(),
                         "config_path": self.root.path().join("config.json"), "service": self.identity,
                         "client_matches_service": true,
-                        "managed_path": self.registry()?.managed_path(),
+                        "managed_path": registry.managed_path(), "development_path": registry.stores()[1], "testing_path": registry.stores()[2],
                         "active_jobs": state.jobs.values().filter(|j| j.phase.active()).count(), "stopping": state.stop}))
             }
             Action::Stop {} => {
@@ -142,6 +143,84 @@ impl Manager {
                 Ok(json!({"stopping": true}))
             }
             Action::Profiles {} => Ok(json!(Registry::profiles())),
+            Action::TierInventory { tier } => Ok(self.registry()?.tier_inventory(tier)),
+            Action::Storage {
+                development_root,
+                testing_root,
+            } => {
+                if development_root.is_some() || testing_root.is_some() {
+                    let state = self.state.lock().unwrap();
+                    ensure!(
+                        !state.stop
+                            && state.active.is_none()
+                            && state.jobs.values().all(|job| !job.phase.active()),
+                        "Wait for the provisioning queue to finish before selecting storage"
+                    );
+                    let mut config: crate::registry::Config =
+                        read_json(&self.root.path().join("config.json"))?.unwrap_or_default();
+                    if let Some(path) = development_root {
+                        config.development_root =
+                            Some(crate::store::display_path(&Root::local_path(&path)?).into());
+                    }
+                    if let Some(path) = testing_root {
+                        config.testing_root =
+                            Some(crate::store::display_path(&Root::local_path(&path)?).into());
+                    }
+                    if let Some(testing) = &config.testing_root {
+                        let retained = testing.join(".cirnet-toolchains/storage.json");
+                        if !retained.exists() {
+                            write_json(
+                                &retained,
+                                &json!({"schema":1,"testing_root": crate::store::display_path(testing),"existing_root":config.existing_root.as_deref().map(crate::store::display_path)}),
+                            )?;
+                        }
+                    }
+                    write_json(&self.root.path().join("config.json"), &config)?;
+                }
+                let registry = self.registry()?;
+                Ok(
+                    json!({"state":self.root.path(),"development":registry.stores()[1],"testing":registry.stores()[2],"legacy":registry.stores()[0]}),
+                )
+            }
+            Action::Workspace {
+                root,
+                repositories,
+                preview,
+                offline,
+            } => {
+                let registry = self.registry()?;
+                let entries: Vec<_> = registry
+                    .workspace(&root, &repositories)?
+                    .into_iter()
+                    .map(|(repository, id)| {
+                        let mut entry = json!({"repository": repository, "repository_id": id});
+                        let tools = match Registry::workspace_tools(&repository) {
+                            Ok(tools) => tools,
+                            Err(error) => {
+                                entry["error"] = format!("{error:#}").into();
+                                return entry;
+                            }
+                        };
+                        entry["additional_tools"] = json!(tools);
+                        if preview {
+                            let profile = Profile {
+                                repository,
+                                revision: None,
+                                verification: false,
+                                additional_tools: tools,
+                            };
+                            match provision::preview(&registry, &profile, Operation::Setup, offline)
+                            {
+                                Ok(plan) => entry["preview"] = json!(plan),
+                                Err(error) => entry["error"] = format!("{error:#}").into(),
+                            }
+                        }
+                        entry
+                    })
+                    .collect();
+                let fingerprint = crate::store::digest(&serde_json::to_vec(&entries)?);
+                Ok(json!({"repositories": entries, "fingerprint": fingerprint}))
+            }
             Action::Inventory { repository: None } => {
                 Ok(serde_json::to_value(self.registry()?.inventory())?)
             }

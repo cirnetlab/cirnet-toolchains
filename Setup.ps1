@@ -4,6 +4,12 @@ param(
     [string]$Root = $(if ($env:CIRNET_TOOLCHAINS_ROOT) { $env:CIRNET_TOOLCHAINS_ROOT } else { Join-Path $env:LOCALAPPDATA 'CIRNETLAB/Toolchains' }),
     [string]$ExistingRoot,
     [string]$ManagedRoot,
+    [string]$DevelopmentRoot,
+    [string]$TestingRoot,
+    [switch]$Workspace,
+    [string]$WorkspaceRoot = (Split-Path -Parent $PSScriptRoot),
+    [switch]$PreviewOnly,
+    [switch]$AddToUserPath,
     [string[]]$Repository,
     [string[]]$AdditionalTool,
     [Parameter(ParameterSetName = 'Source')][switch]$BuildFromSource,
@@ -23,7 +29,10 @@ if ($env:OS -ne 'Windows_NT' -or !(Test-Path (Join-Path $env:SystemRoot 'System3
 if ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64') {
     throw 'Toolchains bootstrap requires Windows x64.'
 }
-foreach ($path in @($Root, $ExistingRoot, $ManagedRoot)) {
+if ($AddToUserPath -and ($Workspace -or @($Repository).Count -ne 1 -or $PreviewOnly)) {
+    throw 'User PATH integration requires exactly one ready repository and an explicit -AddToUserPath.'
+}
+foreach ($path in @($Root, $ExistingRoot, $ManagedRoot, $DevelopmentRoot, $TestingRoot)) {
     if ($path -and $path -notmatch '^[A-Za-z]:[\\/]') { throw 'Use absolute local drive paths.' }
 }
 $Root = [IO.Path]::GetFullPath($Root)
@@ -146,7 +155,7 @@ function Invoke-ToolchainsRequest([hashtable]$Request) {
 }
 
 function Update-ToolchainsJson([string]$Path, $Value) {
-    $temporary = Join-Path $Root ([guid]::NewGuid().ToString('N') + '.tmp')
+    $temporary = Join-Path ([IO.Path]::GetDirectoryName($Path)) ([guid]::NewGuid().ToString('N') + '.tmp')
     try {
         [IO.File]::WriteAllText($temporary, ($Value | ConvertTo-Json -Depth 32))
         if ([IO.File]::Exists($Path)) {
@@ -155,6 +164,17 @@ function Update-ToolchainsJson([string]$Path, $Value) {
     } finally {
         if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary }
     }
+}
+
+function Submit-SetupPlan([hashtable]$Profile, $Plan) {
+    $job = Invoke-ToolchainsRequest @{ action='submit'; profile=$Profile; operation='setup'; offline=[bool]$Offline; preview=$Plan.fingerprint }
+    $deadline = [DateTime]::UtcNow.AddMinutes(45)
+    do {
+        if ([DateTime]::UtcNow -gt $deadline) { throw "Toolchains setup job $($job.id) is still running. Use cnl tools job to reconnect." }
+        Start-Sleep -Milliseconds 500
+        $job = Invoke-ToolchainsRequest @{action='job';id=$job.id}
+    } while ($job.phase -in @('queued','running','cancelling'))
+    $job
 }
 
 function Test-Rust([string]$Cargo, [string]$Channel) {
@@ -266,17 +286,41 @@ try {
     $settings = if ([IO.File]::Exists($config)) {
         Get-Content -Raw -LiteralPath $config | ConvertFrom-Json
     } else { [pscustomobject]@{} }
-    if ($Repository -and !$ManagedRoot -and !$settings.managed_root -and $ExistingRoot -and (Test-Path -LiteralPath $ExistingRoot -PathType Container)) {
+    $defaultRoot = Join-Path $env:LOCALAPPDATA 'CIRNETLAB/Toolchains'
+    $tiered = $Workspace -or $DevelopmentRoot -or $TestingRoot -or $settings.testing_root -or
+        ($Root -ieq $defaultRoot -and !$ManagedRoot -and !$settings.managed_root)
+    if ($tiered) {
+        if (!$TestingRoot) {
+            $TestingRoot = if ($settings.testing_root) { $settings.testing_root } elseif ($ExistingRoot) { $ExistingRoot }
+                elseif ($ManagedRoot) { $ManagedRoot } else { Join-Path $env:LOCALAPPDATA 'CIRNETLAB/TestingTools' }
+        }
+        $TestingRoot = [IO.Path]::GetFullPath($TestingRoot)
+        $retained = Join-Path $TestingRoot '.cirnet-toolchains/storage.json'
+        if ([IO.File]::Exists($retained)) {
+            $layout = Get-Content -Raw -LiteralPath $retained | ConvertFrom-Json
+            if ($layout.schema -ne 1 -or $layout.testing_root -ine $TestingRoot) { throw 'Retained tool storage record does not match the selected testing root.' }
+            if (!$ExistingRoot -and $layout.existing_root -match '^[A-Za-z]:[\\/]') { $ExistingRoot = $layout.existing_root }
+        }
+        if (!$DevelopmentRoot) {
+            $DevelopmentRoot = if ($settings.development_root) { $settings.development_root }
+                else { Join-Path $env:LOCALAPPDATA 'CIRNETLAB/DevelopmentTools' }
+        }
+        foreach ($store in $DevelopmentRoot,$TestingRoot) {
+            if ($store -notmatch '^[A-Za-z]:[\\/]') { throw 'Tier storage must be an absolute local drive path.' }
+            $null = [IO.Directory]::CreateDirectory($store)
+        }
+    }
+    if ($Repository -and !$tiered -and !$ManagedRoot -and !$settings.managed_root -and $ExistingRoot -and (Test-Path -LiteralPath $ExistingRoot -PathType Container)) {
         $ManagedRoot = [IO.Path]::GetFullPath($ExistingRoot)
     }
     $configChanged = $false
-    foreach ($entry in @(@{key='existing_root'; value=$ExistingRoot}, @{key='managed_root'; value=$ManagedRoot})) {
+    foreach ($entry in @(@{key='existing_root'; value=$ExistingRoot}, @{key='managed_root'; value=$ManagedRoot}, @{key='development_root'; value=$DevelopmentRoot}, @{key='testing_root'; value=$TestingRoot})) {
         if (!$entry.value) { continue }
         $property = $settings.PSObject.Properties[$entry.key]
         $value = [IO.Path]::GetFullPath($entry.value)
         if ($property -and $property.Value) {
-            if ($entry.key -eq 'managed_root' -and $property.Value -ine $value) {
-                throw 'A different managed_root is already configured. Review and edit config.json explicitly.'
+            if ($entry.key -ne 'existing_root' -and $property.Value -ine $value) {
+                throw "A different $($entry.key) is already configured. Review and edit config.json explicitly."
             }
             continue
         }
@@ -298,61 +342,78 @@ try {
         }
     }
 
+    if ($tiered -and ![IO.File]::Exists($retained)) {
+        $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($retained))
+        Update-ToolchainsJson $retained @{schema=1; testing_root=$TestingRoot; existing_root=$settings.existing_root}
+    }
     $env:CIRNET_TOOLCHAINS_ROOT = $Root
     if ($ManagedRoot) { $env:CIRNET_TOOLCHAINS_MANAGED_ROOT = $ManagedRoot }
     $service = $null
     $results = @()
-    if ($StartService -or $Repository) { $service = Invoke-ToolchainsRequest @{action='status'} }
-    foreach ($checkout in $Repository) {
-        $path = (Resolve-Path -LiteralPath $checkout).ProviderPath
-        $profile = @{repository=$path}
-        if ($AdditionalTool) { $profile.additional_tools = $AdditionalTool }
-        $preview = @{action='preview'; profile=$profile; operation='setup'; offline=[bool]$Offline}
-        $plan = Invoke-ToolchainsRequest $preview
-        $rust = $plan.environment.missing.rustc
-        $rustMissing = @($plan.environment.missing.PSObject.Properties.Name | Where-Object { $_ -in 'rustc','cargo','rustfmt','cargo-clippy','rust-src','llvm-tools-preview' })
-        if ($rustMissing.Count -and !$Offline -and !$plan.environment.missing.msvc -and !$plan.environment.missing.'windows-sdk') {
-            $installedRust = $plan.environment.tools | Where-Object tool -EQ 'rustc'
-            $wanted = if ($rust.exact) { $rust.exact } elseif ($installedRust) { $installedRust.version } else { $channel }
-            if ($rust.minimum -and [version]$rust.minimum -gt [version]$wanted) {
-                throw 'The repository requires a newer Rust version. Pin the exact toolchain in rust-toolchain.toml.'
-            }
-            $components = @(foreach ($step in $plan.steps) {
-                switch ($step.tool) {
-                    'cargo-clippy' { 'clippy' }
-                    'rustfmt' { 'rustfmt' }
-                    'rust-src' { 'rust-src' }
-                    'llvm-tools-preview' { 'llvm-tools-preview' }
-                }
-            })
-            $null = Install-PinnedRust $wanted $components
-            $plan = Invoke-ToolchainsRequest $preview
-        }
-        $installerReview = @($plan.steps | Where-Object requires_approval)
-        if ($installerReview.Count) {
-            Write-Warning "$path requires individual installer approval. Independent steps will run. Review the remaining plan with cnl tools setup."
-        }
-        $job = Invoke-ToolchainsRequest @{
-            action='submit'; profile=$profile; operation='setup'; offline=[bool]$Offline
-            preview=$plan.fingerprint; allow_installer=$false
-        }
-        $deadline = [DateTime]::UtcNow.AddMinutes(45)
-        do {
-            if ([DateTime]::UtcNow -gt $deadline) { throw "Toolchains setup job $($job.id) is still running. Use cnl tools job to reconnect." }
-            Start-Sleep -Milliseconds 500
-            $job = Invoke-ToolchainsRequest @{action='job'; id=$job.id}
-        } while ($job.phase -in @('queued','running','cancelling'))
-        $pending = $job.pending
-        $owners = @($plan.steps | Where-Object { $_.owner_action -or $_.requires_approval })
-        if ($job.phase -ne 'succeeded') {
-            Write-Warning "Setup for $path ended with job $($job.id) $($job.phase). $($job.error)"
-            if ($pending) {
-                foreach ($entry in $pending.PSObject.Properties) { Write-Warning "$($entry.Name): $($entry.Value)" }
+    $workspaceTools = @{}
+    if ($StartService -or $Repository -or $Workspace) { $service = Invoke-ToolchainsRequest @{action='status'} }
+    if ($Workspace) {
+        $WorkspaceRoot = (Resolve-Path -LiteralPath $WorkspaceRoot).ProviderPath
+        if (!$PreviewOnly) {
+            $bootstrapProfile = @{repository=$Root; additional_tools=@('git')}
+            $gitPreview = Invoke-ToolchainsRequest @{action='preview';profile=$bootstrapProfile;operation='setup';offline=[bool]$Offline}
+            if ($gitPreview.environment.missing.git) {
+                $gitJob = Submit-SetupPlan $bootstrapProfile $gitPreview
+                if ($gitJob.phase -ne 'succeeded') { throw "Workspace Git provisioning ended with job $($gitJob.id) $($gitJob.phase). $($gitJob.error)" }
             }
         }
-        $results += [pscustomobject]@{ repository=$path; job=$job; ownerActions=$owners; ready=($job.phase -eq 'succeeded') }
+        $selection = Invoke-ToolchainsRequest @{action='workspace';root=$WorkspaceRoot;repositories=@($Repository | Where-Object { $_ })}
+        $Repository = @(foreach ($entry in $selection.repositories) {
+            $checkout = $entry.repository -replace '^\\\\\?\\', ''
+            if ($entry.error) { $results += [pscustomobject]@{repository=$checkout;error=$entry.error;ready=$false}; continue }
+            $workspaceTools[$checkout] = $entry.additional_tools
+            $checkout
+        })
     }
-    [pscustomobject]@{ executable=$exe; version=$version; sha256=$sha256; root=$Root; managedRoot=$settings.managed_root; service=$service; repositories=$results }
+    foreach ($checkout in $Repository) {
+        try {
+            $path = (Resolve-Path -LiteralPath $checkout).ProviderPath
+            $profile = @{repository=$path}
+            $tools = @(@($AdditionalTool) + @($workspaceTools[$checkout]) | Where-Object { $_ } | Sort-Object -Unique)
+            if ($tools.Count) { $profile.additional_tools = $tools }
+            $preview = @{action='preview'; profile=$profile; operation='setup'; offline=[bool]$Offline}
+            $plan = Invoke-ToolchainsRequest $preview
+            if ($PreviewOnly) {
+                $results += [pscustomobject]@{repository=$path; preview=$plan; ready=(!$plan.environment.missing.PSObject.Properties.Name)}
+                continue
+            }
+            $installerReview = @($plan.steps | Where-Object requires_approval)
+            if ($installerReview.Count) {
+                Write-Warning "$path requires individual installer approval. Independent steps will run. Review the remaining plan with cnl tools setup."
+            }
+            $job = Submit-SetupPlan $profile $plan
+            $pending = $job.pending
+            $owners = @($plan.steps | Where-Object { $_.owner_action -or $_.requires_approval })
+            if ($job.phase -ne 'succeeded') {
+                Write-Warning "Setup for $path ended with job $($job.id) $($job.phase). $($job.error)"
+                if ($pending) {
+                    foreach ($entry in $pending.PSObject.Properties) { Write-Warning "$($entry.Name): $($entry.Value)" }
+                }
+            }
+            if ($AddToUserPath -and $job.phase -eq 'succeeded') {
+                $environment = Invoke-ToolchainsRequest (@{action='resolve'} + $profile)
+                $inventory = Invoke-ToolchainsRequest @{action='tier_inventory';tier='development'}
+                $ids = @($inventory.tools | ForEach-Object { $_.tool })
+                $paths = @(foreach ($tool in $environment.tools) {
+                    if ($tool.tool -in $ids) { [IO.Path]::GetDirectoryName(($tool.executable -replace '^\\\\\?\\', '')) }
+                })
+                $userPath = [Environment]::GetEnvironmentVariable('Path','User')
+                $combined = @($userPath -split ';' | Where-Object { $_ })
+                foreach ($entry in $paths) { if ($entry -notin $combined) { $combined += $entry } }
+                if (($combined -join ';') -ne $userPath) { [Environment]::SetEnvironmentVariable('Path',($combined -join ';'),'User') }
+            }
+            $results += [pscustomobject]@{ repository=$path; preview=$plan; job=$job; ownerActions=$owners; ready=($job.phase -eq 'succeeded') }
+        } catch {
+            if (!$Workspace -and $Repository.Count -eq 1) { throw }
+            $results += [pscustomobject]@{ repository=$checkout; error=$_.Exception.Message; ready=$false }
+        }
+    }
+    [pscustomobject]@{ executable=$exe; version=$version; sha256=$sha256; root=$Root; managedRoot=$settings.managed_root; developmentRoot=$settings.development_root; testingRoot=$settings.testing_root; service=$service; repositories=$results }
 } finally {
     if ($msvcEnvironment) {
         foreach ($item in $msvcEnvironment.GetEnumerator()) { [Environment]::SetEnvironmentVariable($item.Key, $item.Value) }
