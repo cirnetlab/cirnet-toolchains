@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- Resolve committed repository inputs and check Rust components, Windows SDK, MSVC and Qt readiness.
+- Pin additional portable tools, separate managed package storage from service state, and coalesce equivalent active jobs.
+- Accept reviewed bootstrap artifacts from a local file or HTTPS with a pinned digest.
+
 ## v0.1.0 — Development
 
 Development version for the initial Windows x64 implementation.

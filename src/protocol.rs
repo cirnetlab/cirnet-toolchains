@@ -34,6 +34,10 @@ pub enum Action {
     },
     Resolve {
         repository: PathBuf,
+        #[serde(default)]
+        revision: Option<String>,
+        #[serde(default)]
+        verification: bool,
     },
     Preview {
         profile: Profile,

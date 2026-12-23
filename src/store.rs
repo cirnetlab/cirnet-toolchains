@@ -1,7 +1,10 @@
 use std::{
     env, fs,
-    io::{Read, Write},
+    io::{Read, Seek, Write},
     path::{Path, PathBuf},
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, ensure};
@@ -25,6 +28,16 @@ impl Root {
     }
 
     pub fn at(path: &Path) -> Result<Self> {
+        let path = Self::validate_local(path)?;
+        fs::create_dir_all(path)?;
+        Ok(Self(path.canonicalize()?))
+    }
+
+    pub(crate) fn local_path(path: &Path) -> Result<PathBuf> {
+        Ok(Self::validate_local(path)?.canonicalize()?)
+    }
+
+    fn validate_local(path: &Path) -> Result<&Path> {
         ensure!(path.is_absolute(), "Toolchains root must be absolute");
         #[cfg(windows)]
         ensure!(
@@ -32,8 +45,7 @@ impl Root {
                 if matches!(prefix.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_))),
             "Toolchains root must be on a local drive",
         );
-        fs::create_dir_all(path)?;
-        Ok(Self(path.canonicalize()?))
+        Ok(path)
     }
 
     pub fn path(&self) -> &Path {
@@ -77,6 +89,46 @@ pub(crate) fn write_json(path: &Path, value: &impl Serialize) -> Result<()> {
 
 pub(crate) fn digest(value: &[u8]) -> String {
     format!("{:x}", Sha256::digest(value))
+}
+
+pub(crate) fn capture(command: &mut Command, limit: usize) -> Result<Vec<u8>> {
+    let (status, bytes) = capture_status(command, limit)?;
+    ensure!(status.success(), "Metadata command failed with {status}");
+    Ok(bytes)
+}
+
+pub(crate) fn capture_status(
+    command: &mut Command,
+    limit: usize,
+) -> Result<(std::process::ExitStatus, Vec<u8>)> {
+    let mut output = tempfile::tempfile()?;
+    command
+        .stdin(Stdio::null())
+        .stdout(output.try_clone()?)
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let mut child = command.spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline || output.metadata()?.len() > limit as u64 {
+            let _ = child.kill();
+            let _ = child.wait();
+            anyhow::bail!("Metadata command exceeded its time or output limit");
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    output.rewind()?;
+    let mut bytes = Vec::new();
+    output.take((limit + 1) as u64).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= limit, "Metadata output exceeded its limit");
+    Ok((status, bytes))
 }
 
 pub(crate) fn file_digest(path: &Path) -> Result<String> {

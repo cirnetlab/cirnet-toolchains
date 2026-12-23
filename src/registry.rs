@@ -11,7 +11,30 @@ use std::{
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::store::{Root, digest, file_digest, read_json};
+use crate::{
+    source::Source,
+    store::{Root, digest, file_digest, read_json},
+};
+
+const REPOSITORY_INPUTS: &[&str] = &[
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+    "rust-toolchain",
+    "go.mod",
+    "go.sum",
+    "package.json",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "CMakeLists.txt",
+    "desktop/CMakeLists.txt",
+    "docs/en/index.md",
+    "docs/en/operations/native-candidate.md",
+    "en/docs/distribution.md",
+    "scripts/check_rtl.py",
+    ".github/workflows/native-interface.yml",
+];
 
 const CATALOG: &str = include_str!("../registry/tools.json");
 
@@ -34,6 +57,7 @@ struct Tool {
 #[serde(deny_unknown_fields)]
 pub(crate) struct Config {
     pub existing_root: Option<PathBuf>,
+    pub managed_root: Option<PathBuf>,
     #[serde(default)]
     pub executables: BTreeMap<String, Vec<PathBuf>>,
     #[cfg(windows)]
@@ -77,6 +101,8 @@ pub struct Identity {
 pub struct Environment {
     pub schema: u32,
     pub repository: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<String>,
     pub inputs: BTreeMap<String, String>,
     pub tools: Vec<Identity>,
     pub missing: BTreeMap<String, Requirement>,
@@ -117,6 +143,7 @@ pub(crate) struct Receipt {
 
 pub struct Registry {
     root: Root,
+    managed: PathBuf,
     catalog: Catalog,
     pub(crate) config: Config,
 }
@@ -130,6 +157,13 @@ impl Registry {
             config.existing_root =
                 env::var_os("CIRNET_TOOLCHAINS_EXISTING_ROOT").map(PathBuf::from);
         }
+        let configured_store = env::var_os("CIRNET_TOOLCHAINS_MANAGED_ROOT")
+            .map(PathBuf::from)
+            .or_else(|| config.managed_root.clone());
+        let managed = match configured_store {
+            Some(path) => Root::local_path(&path)?.join(".cirnet-toolchains"),
+            None => root.path().to_path_buf(),
+        };
         for (id, candidates) in &config.executables {
             ensure!(
                 catalog.tools.contains_key(id),
@@ -168,9 +202,32 @@ impl Registry {
         }
         Ok(Self {
             root,
+            managed,
             catalog,
             config,
         })
+    }
+
+    pub(crate) fn managed_path(&self) -> &Path {
+        &self.managed
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn lock_managed(&self) -> Result<fs::File> {
+        let managed = Root::at(&self.managed)?;
+        ensure!(
+            managed.path() == self.managed,
+            "Managed tool storage must not redirect"
+        );
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(managed.path().join("install.lock"))?;
+        lock.try_lock()
+            .context("Another service is provisioning this tool storage")?;
+        Ok(lock)
     }
 
     pub fn profiles() -> &'static [&'static str] {
@@ -197,27 +254,36 @@ impl Registry {
         &self,
         repository: &Path,
     ) -> Result<(BTreeMap<String, Requirement>, BTreeMap<String, String>)> {
+        self.requirements_for(repository, None, false)
+    }
+
+    fn requirements_for(
+        &self,
+        repository: &Path,
+        revision: Option<&str>,
+        verification: bool,
+    ) -> Result<(BTreeMap<String, Requirement>, BTreeMap<String, String>)> {
         let mut requirements = BTreeMap::<String, Requirement>::new();
         let mut inputs = BTreeMap::new();
         ensure!(
             repository.is_absolute() && repository.is_dir(),
             "Repository directory must be absolute and exist"
         );
+        let source = if let Some(revision) = revision {
+            let git = self
+                .discover("git", &Requirement::default(), None)
+                .context("Git is required to read the selected commit")?;
+            inputs.insert("git-executable-sha256".into(), git.sha256);
+            Source::committed(repository, git.executable, revision, REPOSITORY_INPUTS)?
+        } else {
+            Source::working_tree(repository)
+        };
         let read = |name: &str, inputs: &mut BTreeMap<String, String>| -> Result<Option<String>> {
-            let path = repository.join(name);
-            let mut file = match fs::File::open(&path) {
-                Ok(file) => file.take(16 * 1024 * 1024 + 1),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(error) => return Err(error.into()),
-            };
-            let mut text = String::new();
-            file.read_to_string(&mut text)?;
-            ensure!(
-                text.len() <= 16 * 1024 * 1024,
-                "Repository input is too large: {name}"
-            );
-            inputs.insert(name.into(), digest(text.as_bytes()));
-            Ok(Some(text))
+            let text = source.read(name)?;
+            if let Some(value) = &text {
+                inputs.insert(name.into(), digest(value.as_bytes()));
+            }
+            Ok(text)
         };
         if let Some(manifest) = read("Cargo.toml", &mut inputs)? {
             let manifest: toml::Value = toml::from_str(&manifest)?;
@@ -232,16 +298,42 @@ impl Registry {
                         .get("rust-version")?
                         .as_str()
                 });
-            let channel = read("rust-toolchain.toml", &mut inputs)?
+            let toolchain = read("rust-toolchain.toml", &mut inputs)?
                 .map(|text| toml::from_str::<toml::Value>(&text))
-                .transpose()?
-                .and_then(|parsed| {
-                    parsed
-                        .get("toolchain")?
-                        .get("channel")?
-                        .as_str()
-                        .map(str::to_owned)
-                });
+                .transpose()?;
+            let toolchain = toolchain
+                .as_ref()
+                .and_then(|parsed| parsed.get("toolchain"));
+            let channel = match toolchain {
+                Some(spec) => spec
+                    .get("channel")
+                    .and_then(toml::Value::as_str)
+                    .map(str::to_owned),
+                None => read("rust-toolchain", &mut inputs)?.map(|text| text.trim().to_owned()),
+            };
+            if let Some(spec) = toolchain {
+                if let Some(components) = spec.get("components").and_then(toml::Value::as_array) {
+                    for component in components {
+                        let id = match component.as_str() {
+                            Some("clippy") => "cargo-clippy",
+                            Some("rustfmt") => "rustfmt",
+                            Some("rust-src") => "rust-src",
+                            Some("llvm-tools-preview") => "llvm-tools-preview",
+                            Some("rustc" | "rust-std" | "cargo") => continue,
+                            _ => bail!("Unsupported Rust component {component}"),
+                        };
+                        requirements.entry(id.into()).or_default();
+                    }
+                }
+                if let Some(targets) = spec.get("targets").and_then(toml::Value::as_array) {
+                    ensure!(
+                        targets
+                            .iter()
+                            .all(|target| target.as_str() == Some("x86_64-pc-windows-msvc")),
+                        "This Windows x64 resolver does not support the requested Rust target"
+                    );
+                }
+            }
             if let Some(channel) = &channel {
                 ensure!(
                     version_tuple(channel).is_some()
@@ -258,20 +350,27 @@ impl Registry {
                     node_engine: None,
                 },
             );
+            if cfg!(windows) {
+                requirements.entry("msvc".into()).or_default();
+            }
             read("Cargo.lock", &mut inputs)?;
         }
         if let Some(manifest) = read("go.mod", &mut inputs)? {
             let minimum = manifest
                 .lines()
                 .find_map(|line| line.strip_prefix("go ").map(str::trim));
-            let exact = manifest
+            let suggested = manifest
                 .lines()
                 .find_map(|line| line.strip_prefix("toolchain go").map(str::trim));
+            let minimum = [minimum, suggested]
+                .into_iter()
+                .flatten()
+                .max_by_key(|value| version_tuple(value));
             requirements.insert(
                 "go".into(),
                 Requirement {
                     minimum: minimum.map(str::to_owned),
-                    exact: exact.map(str::to_owned),
+                    exact: None,
                     node_engine: None,
                 },
             );
@@ -286,11 +385,23 @@ impl Registry {
                     ..Requirement::default()
                 },
             );
+            let npm = parsed["packageManager"]
+                .as_str()
+                .and_then(|value| value.strip_prefix("npm@"))
+                .map(|value| value.split('+').next().unwrap_or(value).to_owned());
+            if parsed["scripts"].is_object() || npm.is_some() {
+                requirements.entry("npm".into()).or_default().exact = npm;
+            }
             for name in ["package-lock.json", "pnpm-lock.yaml", "yarn.lock"] {
-                read(name, &mut inputs)?;
+                if read(name, &mut inputs)?.is_some() && name == "package-lock.json" {
+                    requirements.entry("npm".into()).or_default();
+                }
             }
         }
         for file in ["CMakeLists.txt", "desktop/CMakeLists.txt"] {
+            if file == "desktop/CMakeLists.txt" && verification {
+                continue;
+            }
             if let Some(manifest) = read(file, &mut inputs)? {
                 let minimum = manifest
                     .lines()
@@ -304,6 +415,20 @@ impl Registry {
                             .next()
                     })
                     .map(str::to_owned);
+                if cfg!(windows) {
+                    requirements.entry("msvc".into()).or_default();
+                    if let Some(qt) = manifest
+                        .lines()
+                        .find_map(|line| {
+                            line.trim()
+                                .strip_prefix("find_package(Qt6 ")
+                                .and_then(|value| value.split_whitespace().next())
+                        })
+                        .filter(|value| version_tuple(value).is_some())
+                    {
+                        requirements.entry("qt".into()).or_default().minimum = Some(qt.into());
+                    }
+                }
                 requirements.insert(
                     "cmake".into(),
                     Requirement {
@@ -318,6 +443,8 @@ impl Registry {
                 read("docs/en/index.md", &mut inputs)?;
                 requirements.entry("git".into()).or_default();
                 requirements.entry("node".into()).or_default().minimum = Some("26.0".into());
+                requirements.entry("npm".into()).or_default();
+                requirements.entry("cmake".into()).or_default();
                 requirements.entry("pwsh".into()).or_default().minimum = Some("7.4".into());
             }
             Some("cirnet-remote") => {
@@ -325,6 +452,7 @@ impl Registry {
                 requirements.entry("git".into()).or_default();
                 requirements.entry("cmake".into()).or_default();
                 requirements.entry("node".into()).or_default().exact = Some("26.12.1".into());
+                requirements.entry("npm".into()).or_default();
                 requirements.entry("pwsh".into()).or_default().minimum = Some("7.4".into());
             }
             Some("cirnet-testing") => {
@@ -332,11 +460,20 @@ impl Registry {
                 requirements.entry("git".into()).or_default();
                 requirements.entry("pwsh".into()).or_default().minimum = Some("7.2".into());
             }
+            Some("cirnet-interface") => {
+                if let Some(workflow) = read(".github/workflows/native-interface.yml", &mut inputs)?
+                    && let Some(version) = workflow
+                        .lines()
+                        .find_map(|line| line.trim().strip_prefix("node-version:").map(str::trim))
+                    && version_tuple(version).is_some()
+                {
+                    requirements.entry("node".into()).or_default().exact = Some(version.into());
+                }
+            }
             Some("cirnet-embedded-hardware")
-                if repository.join("scripts/check_rtl.py").is_file() =>
+                if read("scripts/check_rtl.py", &mut inputs)?.is_some() =>
             {
                 requirements.entry("python".into()).or_default();
-                read("scripts/check_rtl.py", &mut inputs)?;
             }
             _ => {}
         }
@@ -345,39 +482,104 @@ impl Registry {
             "No supported build requirements found in {}",
             repository.display()
         );
-        for (id, requirement) in requirements.clone() {
+        let mut pending: Vec<_> = requirements.keys().cloned().collect();
+        while let Some(id) = pending.pop() {
             for dependency in &self.catalog.tools[&id].depends {
-                requirements
-                    .entry(dependency.clone())
-                    .or_insert_with(|| requirement.clone());
+                if let std::collections::btree_map::Entry::Vacant(entry) =
+                    requirements.entry(dependency.clone())
+                {
+                    entry.insert(Requirement::default());
+                    pending.push(dependency.clone());
+                }
             }
+        }
+        if let Some(rustc) = requirements.get("rustc").cloned()
+            && let Some(cargo) = requirements.get_mut("cargo")
+        {
+            *cargo = rustc;
         }
         Ok((requirements, inputs))
     }
 
     pub fn inventory(&self) -> BTreeMap<String, Option<Identity>> {
+        let default = Requirement::default();
+        let rustc = self.discover("rustc", &default, None);
+        let node = self.discover("node", &default, None);
+        #[cfg(windows)]
+        let mut kit =
+            crate::windows_kit::Kit::detect(Some(&default), self.config.existing_root.as_deref());
         self.catalog
             .tools
             .keys()
-            .map(|id| (id.clone(), self.discover(id, &Requirement::default(), None)))
+            .map(|id| {
+                let identity = match id.as_str() {
+                    "rustc" => rustc.clone(),
+                    "node" => node.clone(),
+                    "npm" => node.as_ref().and_then(|node| self.npm(node, &default)),
+                    "rust-src" | "llvm-tools-preview" => {
+                        rustc.as_ref().and_then(|tool| rust_component(id, tool))
+                    }
+                    #[cfg(windows)]
+                    "msvc" | "windows-sdk" | "qt" => kit.tools.remove(id.as_str()),
+                    _ => self.discover(id, &default, None),
+                };
+                (id.clone(), identity)
+            })
             .collect()
     }
 
     pub fn resolve(&self, repo: &Path) -> Result<Environment> {
+        self.resolve_for(repo, None, false)
+    }
+
+    pub fn resolve_for(
+        &self,
+        repo: &Path,
+        revision: Option<&str>,
+        verification: bool,
+    ) -> Result<Environment> {
         let repository = repo.canonicalize().context("Open repository directory")?;
-        let (requirements, inputs) = self.requirements(&repository)?;
+        let (requirements, inputs) = self.requirements_for(&repository, revision, verification)?;
+        #[cfg(windows)]
+        let mut kit = if ["msvc", "windows-sdk", "qt"]
+            .iter()
+            .any(|tool| requirements.contains_key(*tool))
+        {
+            crate::windows_kit::Kit::detect(
+                requirements.get("qt"),
+                self.config.existing_root.as_deref(),
+            )
+        } else {
+            crate::windows_kit::Kit::default()
+        };
         let mut tools = Vec::new();
         let mut missing = BTreeMap::new();
         let rustc = requirements
             .get("rustc")
             .and_then(|req| self.discover("rustc", req, None));
+        let node = requirements.get("node").and_then(|req| {
+            let npm = requirements.get("npm");
+            self.discover_matching("node", req, None, |node| {
+                npm.is_none_or(|req| self.npm(node, req).is_some())
+            })
+            .or_else(|| self.discover("node", req, None))
+        });
         let mut variables = BTreeMap::new();
+        #[cfg(windows)]
+        variables.append(&mut kit.variables);
         for (id, requirement) in requirements {
             let tool = match id.as_str() {
                 "rustc" => rustc.clone(),
-                "cargo" => rustc
+                "cargo" | "cargo-clippy" | "rustfmt" => rustc
                     .as_ref()
                     .and_then(|rustc| self.discover(&id, &requirement, rustc.executable.parent())),
+                "node" => node.clone(),
+                "npm" => node.as_ref().and_then(|node| self.npm(node, &requirement)),
+                "rust-src" | "llvm-tools-preview" => {
+                    rustc.as_ref().and_then(|tool| rust_component(&id, tool))
+                }
+                #[cfg(windows)]
+                "msvc" | "windows-sdk" | "qt" => kit.tools.remove(id.as_str()),
                 _ => self.discover(&id, &requirement, None),
             };
             match tool {
@@ -398,17 +600,28 @@ impl Registry {
                 }
             }
         }
+        #[cfg(windows)]
+        tools.extend(kit.tools.into_values());
         let mut path_prepend = Vec::new();
         // Cargo and rustc must come from the same bin directory and precede other PATH entries.
         for tool in &tools {
-            if let Some(parent) = tool.executable.parent()
+            if !matches!(tool.tool.as_str(), "rust-src" | "llvm-tools-preview")
+                && let Some(parent) = tool.executable.parent()
                 && !path_prepend.iter().any(|part| part == parent)
             {
                 path_prepend.push(parent.to_path_buf());
             }
         }
+        #[cfg(windows)]
+        for path in kit.paths {
+            if !path_prepend.contains(&path) {
+                path_prepend.push(path);
+            }
+        }
         let fingerprint = digest(&serde_json::to_vec(&(
             &repository,
+            revision,
+            verification,
             &inputs,
             &tools,
             &missing,
@@ -418,6 +631,7 @@ impl Registry {
         Ok(Environment {
             schema: 1,
             repository,
+            revision: revision.map(str::to_owned),
             inputs,
             tools,
             missing,
@@ -433,6 +647,16 @@ impl Registry {
         requirement: &Requirement,
         paired_bin: Option<&Path>,
     ) -> Option<Identity> {
+        self.discover_matching(id, requirement, paired_bin, |_| true)
+    }
+
+    fn discover_matching(
+        &self,
+        id: &str,
+        requirement: &Requirement,
+        paired_bin: Option<&Path>,
+        select: impl Fn(&Identity) -> bool,
+    ) -> Option<Identity> {
         let tool = self.catalog.tools.get(id)?;
         let executable = exe_name(&tool.executable);
         let mut paths = Vec::new();
@@ -447,8 +671,16 @@ impl Registry {
                         .map(|path| (path, "configured".into(), None)),
                 );
             }
-            let managed = self.root.path().join("packages").join(id);
-            for folder in directories(&managed).into_iter().rev() {
+            let managed = self.managed.join("packages").join(id);
+            let old = self.root.path().join("packages").join(id);
+            let candidates = directories(&managed).into_iter().rev().chain(
+                (old != managed)
+                    .then(|| directories(&old))
+                    .into_iter()
+                    .flatten()
+                    .rev(),
+            );
+            for folder in candidates {
                 if folder
                     .file_name()
                     .is_some_and(|name| name.to_string_lossy().starts_with("install-"))
@@ -468,7 +700,17 @@ impl Registry {
                     }
                 }
             }
-            if matches!(id, "cargo" | "rustc" | "cargo-clippy") {
+            if id == "rustup" {
+                let home = env::var_os("CARGO_HOME").map(PathBuf::from).or_else(|| {
+                    env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join(".cargo"))
+                });
+                let bootstrap = self.root.path().join("bootstrap").join("cargo");
+                for home in std::iter::once(bootstrap).chain(home.filter(|home| home.is_absolute()))
+                {
+                    paths.push((home.join("bin").join(&executable), "rustup".into(), None));
+                }
+            }
+            if matches!(id, "cargo" | "rustc" | "cargo-clippy" | "rustfmt") {
                 let home = env::var_os("RUSTUP_HOME").map(PathBuf::from).or_else(|| {
                     env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join(".rustup"))
                 });
@@ -520,6 +762,10 @@ impl Registry {
                     return None;
                 }
                 let version = self.probe(id, &path).ok()?;
+                #[cfg(windows)]
+                if id == "rustc" && !direct_rust(&path) {
+                    return None;
+                }
                 requirement.accepts(&version).then(|| Identity {
                     tool: id.into(),
                     executable: path,
@@ -528,6 +774,7 @@ impl Registry {
                     source,
                 })
             })
+            .filter(select)
             .reduce(|best, next| {
                 if version_tuple(&next.version) > version_tuple(&best.version) {
                     next
@@ -537,11 +784,44 @@ impl Registry {
             })
     }
 
+    fn npm(&self, node: &Identity, requirement: &Requirement) -> Option<Identity> {
+        let bin = node.executable.parent()?;
+        let wrapper = bin
+            .join(if cfg!(windows) { "npm.cmd" } else { "npm" })
+            .canonicalize()
+            .ok()?;
+        let cli = if cfg!(windows) {
+            bin.join("node_modules/npm/bin/npm-cli.js")
+        } else {
+            wrapper.clone()
+        };
+        let bytes = crate::store::capture(
+            Command::new(&node.executable)
+                .arg(&cli)
+                .arg("--version")
+                .env_remove("NODE_OPTIONS")
+                .env_remove("NODE_PATH"),
+            4096,
+        )
+        .ok()?;
+        let version = std::str::from_utf8(&bytes).ok()?.trim();
+        requirement.accepts(version).then_some(())?;
+        Some(Identity {
+            tool: "npm".into(),
+            version: version.into(),
+            sha256: file_digest(&wrapper).ok()?,
+            executable: wrapper,
+            source: "node_distribution".into(),
+        })
+    }
+
     pub(crate) fn probe(&self, id: &str, executable: &Path) -> Result<String> {
         let tool = self.catalog.tools.get(id).context("Unknown tool")?;
         let mut output = tempfile::tempfile()?;
         let mut command = Command::new(executable);
         command
+            .env_remove("NODE_OPTIONS")
+            .env_remove("NODE_PATH")
             .env("RUSTUP_AUTO_INSTALL", "0")
             .env("GOTOOLCHAIN", "local")
             .args(&tool.probe)
@@ -554,7 +834,7 @@ impl Registry {
             command.creation_flags(0x0800_0000);
         }
         let mut child = command.spawn()?;
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(if id == "pwsh" { 8 } else { 3 });
         let status = loop {
             if let Some(status) = child.try_wait()? {
                 break status;
@@ -577,6 +857,51 @@ impl Registry {
             .map(str::to_owned)
             .context("No version in probe output")
     }
+}
+
+#[cfg(windows)]
+fn direct_rust(path: &Path) -> bool {
+    let Some(root) = path.parent().and_then(Path::parent) else {
+        return false;
+    };
+    let libraries = root.join("lib/rustlib/x86_64-pc-windows-msvc/lib");
+    directories(&root.join("lib/rustlib"))
+        .contains(&root.join("lib/rustlib/x86_64-pc-windows-msvc"))
+        && fs::read_dir(libraries)
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .any(|entry| {
+                entry.file_type().is_ok_and(|kind| kind.is_file())
+                    && entry.file_name().to_string_lossy().starts_with("libstd-")
+            })
+}
+
+fn rust_component(id: &str, rustc: &Identity) -> Option<Identity> {
+    let root = rustc.executable.parent()?.parent()?;
+    let host = if cfg!(windows) {
+        "x86_64-pc-windows-msvc"
+    } else {
+        "x86_64-unknown-linux-gnu"
+    };
+    let component = match id {
+        "rust-src" => root.join("lib/rustlib/src/rust/library/core/src/lib.rs"),
+        "llvm-tools-preview" => root
+            .join("lib/rustlib")
+            .join(host)
+            .join("bin")
+            .join(exe_name("llvm-cov")),
+        _ => return None,
+    }
+    .canonicalize()
+    .ok()?;
+    Some(Identity {
+        tool: id.into(),
+        executable: component.clone(),
+        version: rustc.version.clone(),
+        sha256: file_digest(&component).ok()?,
+        source: "rust_component".into(),
+    })
 }
 
 pub(crate) fn safe_relative(path: &Path) -> bool {
@@ -632,6 +957,7 @@ pub(crate) fn version_tuple(value: &str) -> Option<(u64, u64, u64)> {
     // Windows Git appends a vendor suffix to an otherwise standard version.
     if let Some(suffix) = parts.next()
         && suffix != "windows"
+        && !suffix.bytes().all(|b| b.is_ascii_digit())
     {
         return None;
     }

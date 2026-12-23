@@ -127,6 +127,15 @@ impl Package {
         Ok(())
     }
 
+    fn matches_version(&self, tool: &str, value: &str) -> bool {
+        let actual = if tool == "git" {
+            value.split(".windows.").next().unwrap_or(value)
+        } else {
+            value
+        };
+        actual == self.version
+    }
+
     fn requires_approval(&self) -> bool {
         matches!(
             self.provider,
@@ -183,6 +192,8 @@ pub(crate) struct Step {
     pub package: Option<Package>,
     pub requires_approval: bool,
     pub requirement: Requirement,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_action: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -206,10 +217,13 @@ pub(crate) fn preview(
     let mut requirements: Vec<_> = requirements.into_iter().collect();
     requirements.sort_by_key(|(tool, _)| match tool.as_str() {
         "rustc" => 0,
-        "cargo" => 1,
+        "cargo" | "node" => 1,
         _ => 2,
     });
     for (tool, requirement) in requirements {
+        let node_will_install = steps
+            .iter()
+            .any(|step: &Step| step.tool == "node" && step.disposition == "install");
         let installed = environment
             .tools
             .iter()
@@ -226,6 +240,7 @@ pub(crate) fn preview(
         let (disposition, package) = match (installed, package) {
             (Some(_), _) if operation == Operation::Verify => ("verify", None),
             (None, _) if operation == Operation::Verify => ("missing", None),
+            (None, _) if tool == "npm" && node_will_install => ("bundled", None),
             (Some(identity), Some(package))
                 if operation == Operation::Update
                     && version_tuple(&package.version) > version_tuple(&identity.version) =>
@@ -235,7 +250,7 @@ pub(crate) fn preview(
             (Some(identity), Some(package))
                 if operation == Operation::Repair
                     && matches!(identity.source.as_str(), "portable_zip" | "cargo_source")
-                    && identity.version == package.version =>
+                    && package.matches_version(&tool, &identity.version) =>
             {
                 ("install", Some(package))
             }
@@ -247,16 +262,19 @@ pub(crate) fn preview(
             (None, None) => ("manual", None),
         };
         let requires_approval = package.as_ref().is_some_and(Package::requires_approval);
+        let owner_action = matches!(disposition, "manual" | "missing").then(|| owner_action(&tool));
         steps.push(Step {
             tool,
             disposition,
             package,
             requires_approval,
             requirement,
+            owner_action,
         });
     }
     let fingerprint = digest(&serde_json::to_vec(&(
         &environment.fingerprint,
+        registry.managed_path(),
         operation,
         offline,
         &steps,
@@ -270,6 +288,24 @@ pub(crate) fn preview(
     })
 }
 
+fn owner_action(tool: &str) -> &'static str {
+    match tool {
+        "msvc" => "Install the Visual Studio 2022 x64 C++ Build Tools workload.",
+        "windows-sdk" => {
+            "Install an x64 Windows SDK with C++ headers, libraries, rc.exe and mt.exe."
+        }
+        "qt" => {
+            "Configure QTDIR for a compatible MSVC x64 Qt kit with Widgets, Concurrent and Test."
+        }
+        "rustc" | "cargo" => "Install the repository's pinned x64 MSVC Rust toolchain with rustup.",
+        "rust-src" | "llvm-tools-preview" | "rustfmt" | "cargo-clippy" => {
+            "Install the requested component into the selected Rust toolchain."
+        }
+        "npm" => "Use a compatible Node.js distribution that includes npm.",
+        _ => "Configure a compatible executable or a reviewed package in config.json.",
+    }
+}
+
 pub(crate) fn execute(
     root: &Root,
     registry: &Registry,
@@ -278,13 +314,9 @@ pub(crate) fn execute(
     log: &mut File,
     progress: impl Fn(usize, usize) -> Result<()>,
 ) -> Result<Environment> {
-    for step in &plan.steps {
-        ensure!(
-            !matches!(step.disposition, "manual" | "missing"),
-            "{} requires an installation approved by the tool owner",
-            step.tool
-        );
-    }
+    // Complete reviewed automated steps even when another tool needs an owner action.
+    // The final readiness check still requires every tool.
+
     for (index, step) in plan.steps.iter().enumerate() {
         checkpoint(stop)?;
         progress(index, plan.steps.len())?;
@@ -297,15 +329,19 @@ pub(crate) fn execute(
     let resolved = registry.resolve(&plan.environment.repository)?;
     ensure!(
         resolved.missing.is_empty(),
-        "Environment still has missing requirements"
+        "Environment still has missing requirements: {}",
+        resolved
+            .missing
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ")
     );
     for step in &plan.steps {
         if let Some(package) = &step.package {
             ensure!(
-                resolved
-                    .tools
-                    .iter()
-                    .any(|tool| tool.tool == step.tool && tool.version == package.version),
+                resolved.tools.iter().any(|tool| tool.tool == step.tool
+                    && package.matches_version(&step.tool, &tool.version)),
                 "Provider did not make the selected {} {} visible",
                 step.tool,
                 package.version
@@ -326,7 +362,7 @@ fn install(
     stop: &AtomicBool,
     log: &mut File,
 ) -> Result<()> {
-    let base = root.path().join("packages").join(tool);
+    let base = registry.managed_path().join("packages").join(tool);
     fs::create_dir_all(&base)?;
     let stage = tempfile::Builder::new()
         .prefix("staging-")
@@ -336,7 +372,14 @@ fn install(
             artifact,
             executable,
         } => {
-            let archive = cache(root, artifact, offline, stop, log)?;
+            let archive = cache(
+                registry.managed_path(),
+                root.path(),
+                artifact,
+                offline,
+                stop,
+                log,
+            )?;
             extract(&archive, stage.path(), stop)?;
             (executable, "portable_zip", Some(artifact.sha256.clone()))
         }
@@ -349,20 +392,22 @@ fn install(
                 file_digest(&source.join("Cargo.lock"))? == *lock_sha256,
                 "Source Cargo.lock changed"
             );
-            let cargo = registry
-                .resolve(source)?
+            let environment = registry.resolve(source)?;
+            let cargo = environment
                 .tools
-                .into_iter()
+                .iter()
                 .find(|tool| tool.tool == "cargo")
                 .context("Source requires a compatible, installed Rust toolchain")?;
-            let mut command = Command::new(cargo.executable);
+            let mut command = Command::new(&cargo.executable);
+            environment.apply(&mut command)?;
             command
                 .args(["install", "--locked", "--path"])
                 .arg(source)
                 .arg("--root")
                 .arg(stage.path())
                 .current_dir(stage.path())
-                .env("CARGO_TARGET_DIR", stage.path().join("target"));
+                .env("CARGO_TARGET_DIR", stage.path().join("target"))
+                .env("CARGO_BUILD_BUILD_DIR", stage.path().join("target"));
             if offline {
                 command.arg("--offline");
             }
@@ -380,7 +425,14 @@ fn install(
             artifact,
             arguments,
         } => {
-            let installer = cache(root, artifact, offline, stop, log)?;
+            let installer = cache(
+                registry.managed_path(),
+                root.path(),
+                artifact,
+                offline,
+                stop,
+                log,
+            )?;
             let path = stage.path().join("installer.exe");
             fs::copy(installer, &path)?;
             ensure!(
@@ -427,14 +479,30 @@ fn install(
         Provider::Manual { .. } => bail!("Manual prerequisites require operator action"),
     };
     checkpoint(stop)?;
-    let binary = stage.path().join(executable);
     ensure!(
-        binary.canonicalize()?.starts_with(stage.path()),
-        "Executable escaped staging directory"
+        !stage.path().join("receipt.json").exists(),
+        "Archive contains a reserved receipt path"
     );
-    let found = registry.probe(tool, &binary)?;
+    let suffix = stage
+        .path()
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("staging-"))
+        .context("No staging name")?;
+    let generation = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let installed = base.join(format!("install-{generation:016x}-{suffix}"));
+    fs::rename(stage.path(), &installed)?;
+    // A generation becomes discoverable only after its executable runs at the final path.
+    let binary = installed.join(executable);
     ensure!(
-        found == package.version,
+        binary.canonicalize()?.starts_with(&installed),
+        "Executable escaped its installation directory"
+    );
+    let found = registry
+        .probe(tool, &binary)
+        .context("Validate the installed executable at its final path")?;
+    ensure!(
+        package.matches_version(tool, &found),
         "Expected {} but provider reported {found}",
         package.version
     );
@@ -447,23 +515,8 @@ fn install(
         provider: provider.into(),
         package_sha256: sha256,
     };
-    ensure!(
-        !stage.path().join("receipt.json").exists(),
-        "Archive contains a reserved receipt path"
-    );
-    write_json(&stage.path().join("receipt.json"), &receipt)?;
     checkpoint(stop)?;
-    let suffix = stage
-        .path()
-        .file_name()
-        .context("No staging name")?
-        .to_string_lossy();
-    let generation = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let installed = base.join(format!(
-        "install-{generation:032x}-{}-{suffix}",
-        package.version
-    ));
-    fs::rename(stage.path(), installed)?;
+    write_json(&installed.join("receipt.json"), &receipt)?;
     Ok(())
 }
 
@@ -507,13 +560,23 @@ fn extract(archive: &Path, destination: &Path, stop: &AtomicBool) -> Result<()> 
 }
 
 fn cache(
-    root: &Root,
+    managed: &Path,
+    previous: &Path,
     artifact: &Artifact,
     offline: bool,
     stop: &AtomicBool,
     log: &mut File,
 ) -> Result<PathBuf> {
-    let folder = root.path().join("cache");
+    let former = previous.join("cache").join(&artifact.sha256);
+    if previous != managed
+        && former.is_file()
+        && fs::metadata(&former)?.len() <= MAX_DOWNLOAD
+        && file_digest(&former)? == artifact.sha256
+    {
+        writeln!(log, "legacy cache hit {}", artifact.sha256)?;
+        return Ok(former);
+    }
+    let folder = managed.join("cache");
     fs::create_dir_all(&folder)?;
     let destination = folder.join(&artifact.sha256);
     if destination.exists() {
@@ -761,9 +824,12 @@ mod tests {
         let mut log = tempfile::tempfile()?;
         let stop = AtomicBool::new(false);
         fs::write(&path, b"corrupt")?;
-        assert!(cache(&root, &artifact, true, &stop, &mut log).is_err());
+        assert!(cache(root.path(), root.path(), &artifact, true, &stop, &mut log).is_err());
         fs::write(&path, b"fixture")?;
-        assert_eq!(cache(&root, &artifact, true, &stop, &mut log)?, path);
+        assert_eq!(
+            cache(root.path(), root.path(), &artifact, true, &stop, &mut log)?,
+            path
+        );
         Ok(())
     }
 }

@@ -1,0 +1,252 @@
+use std::{
+    collections::BTreeMap,
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use crate::{
+    registry::{Identity, Requirement, version_tuple},
+    store::{capture, file_digest},
+};
+
+#[derive(Default)]
+pub(crate) struct Kit {
+    pub tools: BTreeMap<&'static str, Identity>,
+    pub paths: Vec<PathBuf>,
+    pub variables: BTreeMap<String, String>,
+}
+
+impl Kit {
+    pub(crate) fn detect(qt: Option<&Requirement>, existing: Option<&Path>) -> Self {
+        let mut kit = Self::default();
+        let program_files = env::var_os("ProgramFiles(x86)").map(PathBuf::from);
+        if let Some(program_files) = &program_files {
+            kit.msvc(program_files);
+            kit.sdk(program_files);
+        }
+        if let Some(qt) = qt {
+            kit.qt(qt, existing);
+        }
+        kit
+    }
+
+    fn msvc(&mut self, program_files: &Path) {
+        let vswhere = program_files.join("Microsoft Visual Studio/Installer/vswhere.exe");
+        let Ok(data) = capture(
+            Command::new(&vswhere).args([
+                "-latest",
+                "-products",
+                "*",
+                "-version",
+                "[17.0,18.0)",
+                "-requires",
+                "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                "-property",
+                "installationPath",
+                "-utf8",
+            ]),
+            16 * 1024,
+        ) else {
+            return;
+        };
+        let Ok(path) = std::str::from_utf8(&data) else {
+            return;
+        };
+        let vs = PathBuf::from(path.trim().trim_start_matches('\u{feff}'));
+        if !vs.is_absolute() {
+            return;
+        }
+        let vc = vs.join("VC");
+        let Ok(version) =
+            fs::read_to_string(vc.join("Auxiliary/Build/Microsoft.VCToolsVersion.default.txt"))
+        else {
+            return;
+        };
+        let version = version.trim();
+        if !valid_version(version) {
+            return;
+        }
+        let toolset = vc.join("Tools/MSVC").join(version);
+        let bin = toolset.join("bin/Hostx64/x64");
+        let cl = bin.join("cl.exe");
+        let link = bin.join("link.exe");
+        if !toolset.join("include/vcruntime.h").is_file()
+            || !toolset.join("lib/x64/libcmt.lib").is_file()
+        {
+            return;
+        }
+        let (Some(cl), Some(link)) = (
+            identity("msvc", &cl, version),
+            identity("msvc-link", &link, version),
+        ) else {
+            return;
+        };
+        self.tools.insert("msvc", cl);
+        self.tools.insert("msvc-link", link);
+        self.paths.push(bin);
+        self.append_path("INCLUDE", toolset.join("include"));
+        self.append_path("LIB", toolset.join("lib/x64"));
+        self.append_path("LIBPATH", toolset.join("lib/x64"));
+        self.set_path("VCINSTALLDIR", vc);
+        self.set_path("VCToolsInstallDir", toolset);
+    }
+
+    fn sdk(&mut self, program_files: &Path) {
+        let mut roots = Vec::new();
+        if let Some(configured) = env::var_os("WindowsSdkDir")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+        {
+            roots.push(configured);
+        }
+        roots.push(program_files.join("Windows Kits/10"));
+        for root in roots {
+            for (version, include) in version_dirs(&root.join("Include")).into_iter().rev() {
+                let bin = root.join("bin").join(&version).join("x64");
+                let lib = root.join("Lib").join(&version);
+                if !include.join("um/Windows.h").is_file()
+                    || !include.join("ucrt/stdio.h").is_file()
+                    || !lib.join("um/x64/kernel32.lib").is_file()
+                    || !lib.join("ucrt/x64/ucrt.lib").is_file()
+                {
+                    continue;
+                }
+                let (Some(rc), Some(mt)) = (
+                    identity("windows-sdk", &bin.join("rc.exe"), &version),
+                    identity("windows-sdk-mt", &bin.join("mt.exe"), &version),
+                ) else {
+                    continue;
+                };
+                self.tools.insert("windows-sdk", rc);
+                self.tools.insert("windows-sdk-mt", mt);
+                self.paths.push(bin);
+                for part in ["ucrt", "shared", "um", "winrt", "cppwinrt"] {
+                    let path = include.join(part);
+                    if path.is_dir() {
+                        self.append_path("INCLUDE", path);
+                    }
+                }
+                self.append_path("LIB", lib.join("ucrt/x64"));
+                self.append_path("LIB", lib.join("um/x64"));
+                self.set_path("WindowsSdkDir", root);
+                self.variables
+                    .insert("WindowsSDKVersion".into(), format!("{version}\\"));
+                return;
+            }
+        }
+    }
+
+    fn qt(&mut self, requirement: &Requirement, existing: Option<&Path>) {
+        let mut candidates: Vec<PathBuf> = env::var_os("QTDIR")
+            .map(PathBuf::from)
+            .into_iter()
+            .collect();
+        let roots = existing.map(|p| p.join("qt")).into_iter().chain(
+            env::var_os("SystemDrive")
+                .map(|drive| PathBuf::from(format!("{}\\Qt", drive.to_string_lossy()))),
+        );
+        for root in roots {
+            for (_, version) in version_dirs(&root).into_iter().rev() {
+                candidates.push(version.join("msvc2022_64"));
+            }
+        }
+        for kit in candidates.into_iter().filter(|kit| kit.is_absolute()) {
+            let mkspecs = kit.join("mkspecs");
+            let Ok(cfg) = fs::read_to_string(mkspecs.join("qconfig.pri")) else {
+                continue;
+            };
+            let value = |key: &str| {
+                cfg.lines().find_map(|line| {
+                    let (name, value) = line.split_once('=')?;
+                    (name.trim() == key).then(|| value.trim())
+                })
+            };
+            if value("QT_ARCH") != Some("x86_64")
+                || !mkspecs.join("qmodule.pri").is_file()
+                || !kit.join("lib/Qt6Core.lib").is_file()
+                || !kit.join("bin/Qt6Core.dll").is_file()
+            {
+                continue;
+            }
+            let Some(version) = value("QT_VERSION").filter(|version| requirement.accepts(version))
+            else {
+                continue;
+            };
+            let cmake = kit.join("lib/cmake");
+            if !["Qt6", "Qt6Widgets", "Qt6Concurrent", "Qt6Test"]
+                .iter()
+                .all(|component| {
+                    cmake
+                        .join(component)
+                        .join(format!("{component}Config.cmake"))
+                        .is_file()
+                })
+            {
+                continue;
+            }
+            let bin = kit.join("bin");
+            let Some(tool) = identity("qt", &bin.join("qmake.exe"), version) else {
+                continue;
+            };
+            self.tools.insert("qt", tool);
+            self.paths.push(bin);
+            self.set_path("Qt6_DIR", cmake.join("Qt6"));
+            self.set_path("QTDIR", kit);
+            return;
+        }
+    }
+
+    fn set_path(&mut self, name: &str, path: PathBuf) {
+        self.variables
+            .insert(name.into(), path.to_string_lossy().into_owned());
+    }
+
+    fn append_path(&mut self, name: &str, path: PathBuf) {
+        let value = self.variables.entry(name.into()).or_default();
+        if !value.is_empty() {
+            value.push(';');
+        }
+        value.push_str(&path.to_string_lossy());
+    }
+}
+
+fn valid_version(value: &str) -> bool {
+    value.bytes().all(|b| b.is_ascii_digit() || b == b'.') && version_tuple(value).is_some()
+}
+
+fn version_dirs(path: &Path) -> Vec<(String, PathBuf)> {
+    let mut found: Vec<_> = fs::read_dir(path)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            (valid_version(&name) && entry.path().is_dir()).then(|| (name, entry.path()))
+        })
+        .collect();
+    found.sort_by_key(|(version, _)| {
+        (
+            version_tuple(version),
+            version
+                .split('.')
+                .nth(3)
+                .and_then(|n| n.parse::<u32>().ok()),
+        )
+    });
+    found
+}
+
+fn identity(tool: &str, path: &Path, version: &str) -> Option<Identity> {
+    let executable = path.canonicalize().ok()?;
+    if !executable.is_file() {
+        return None;
+    }
+    Some(Identity {
+        tool: tool.into(),
+        version: version.into(),
+        sha256: file_digest(&executable).ok()?,
+        executable,
+        source: "windows_kit".into(),
+    })
+}

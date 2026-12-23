@@ -1,6 +1,9 @@
 pub mod protocol;
 mod registry;
+mod source;
 mod store;
+#[cfg(windows)]
+mod windows_kit;
 
 #[cfg(windows)]
 mod jobs;

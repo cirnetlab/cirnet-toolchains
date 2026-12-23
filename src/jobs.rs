@@ -120,6 +120,7 @@ impl Manager {
                 let state = self.state.lock().unwrap();
                 Ok(json!({"pid": std::process::id(), "root": self.root.path(),
                         "config_path": self.root.path().join("config.json"),
+                        "managed_path": self.registry()?.managed_path(),
                         "active_jobs": state.jobs.values().filter(|j| j.phase.active()).count(), "stopping": state.stop}))
             }
             Action::Stop {} => {
@@ -137,10 +138,18 @@ impl Manager {
             }
             Action::Inventory {
                 repository: Some(repository),
-            }
-            | Action::Resolve { repository } => Ok(serde_json::to_value(
+            } => Ok(serde_json::to_value(
                 self.registry()?.resolve(&repository)?,
             )?),
+            Action::Resolve {
+                repository,
+                revision,
+                verification,
+            } => Ok(serde_json::to_value(self.registry()?.resolve_for(
+                &repository,
+                revision.as_deref(),
+                verification,
+            )?)?),
             Action::Preview {
                 profile,
                 operation,
@@ -251,9 +260,34 @@ impl Manager {
         offline: bool,
         allow_installer: bool,
     ) -> Result<Value> {
-        let plan = provision::preview(&self.registry()?, &profile, operation, offline)?;
-        check_plan(&plan, &preview, allow_installer)?;
+        let repository = profile
+            .repository
+            .canonicalize()
+            .context("Open job repository")?;
+        let matching = |state: &State| {
+            state
+                .jobs
+                .values()
+                .find(|job| {
+                    matches!(job.phase, Phase::Queued | Phase::Running)
+                        && job.profile.repository == repository
+                        && job.operation == operation
+                        && job.preview == preview
+                        && job.offline == offline
+                        && job.allow_installer == allow_installer
+                })
+                .cloned()
+        };
+        if let Some(job) = matching(&self.state.lock().unwrap()) {
+            return Ok(json!(job));
+        }
+        let computed = provision::preview(&self.registry()?, &profile, operation, offline);
         let mut state = self.state.lock().unwrap();
+        if let Some(job) = matching(&state) {
+            return Ok(json!(job));
+        }
+        let plan = computed?;
+        check_plan(&plan, &preview, allow_installer)?;
         ensure!(!state.stop, "Service is stopping");
         ensure!(
             state.jobs.values().filter(|job| job.phase.active()).count() < 16,
@@ -364,6 +398,11 @@ impl Manager {
 
     fn run(&self, job: &Job, stop: &AtomicBool) -> Result<Environment> {
         let registry = self.registry()?;
+        let _install_lock = if job.operation == Operation::Verify {
+            None
+        } else {
+            Some(registry.lock_managed()?)
+        };
         let plan = provision::preview(&registry, &job.profile, job.operation, job.offline)?;
         check_plan(&plan, &job.preview, job.allow_installer)?;
         let mut log = OpenOptions::new()
