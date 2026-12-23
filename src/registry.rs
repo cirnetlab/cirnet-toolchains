@@ -12,7 +12,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    source::Source,
+    source::{Source, local_origin},
     store::{Root, digest, file_digest, read_json},
 };
 
@@ -95,12 +95,18 @@ pub struct Identity {
     pub version: String,
     pub sha256: String,
     pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub package_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub entrypoints: BTreeMap<PathBuf, String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Environment {
     pub schema: u32,
     pub repository: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repository_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,
     pub inputs: BTreeMap<String, String>,
@@ -139,6 +145,8 @@ pub(crate) struct Receipt {
     pub executable_sha256: String,
     pub provider: String,
     pub package_sha256: Option<String>,
+    #[serde(default)]
+    pub entrypoints: BTreeMap<PathBuf, String>,
 }
 
 pub struct Registry {
@@ -148,10 +156,66 @@ pub struct Registry {
     pub(crate) config: Config,
 }
 
+type RepositoryRequirements = (
+    BTreeMap<String, Requirement>,
+    BTreeMap<String, String>,
+    Option<&'static str>,
+);
+
+fn repository_id(value: &str) -> Option<&'static str> {
+    let lower = value.trim().to_ascii_lowercase();
+    let slug = [
+        "https://github.com/cirnetlab/",
+        "ssh://git@github.com/cirnetlab/",
+        "git@github.com:cirnetlab/",
+        "github.com/cirnetlab/",
+    ]
+    .iter()
+    .find_map(|prefix| lower.strip_prefix(prefix))?;
+    let slug = slug.strip_suffix(".git").unwrap_or(slug);
+    Registry::profiles().iter().copied().find(|id| *id == slug)
+}
+
+impl Catalog {
+    fn order(&self, roots: impl IntoIterator<Item = String>) -> Result<Vec<String>> {
+        fn visit(
+            catalog: &Catalog,
+            id: &str,
+            active: &mut BTreeSet<String>,
+            visited: &mut BTreeSet<String>,
+            result: &mut Vec<String>,
+        ) -> Result<()> {
+            if visited.contains(id) {
+                return Ok(());
+            }
+            let tool = catalog
+                .tools
+                .get(id)
+                .with_context(|| format!("Unknown tool dependency {id}"))?;
+            ensure!(active.insert(id.into()), "Tool dependency cycle at {id}");
+            for dependency in &tool.depends {
+                visit(catalog, dependency, active, visited, result)?;
+            }
+            active.remove(id);
+            visited.insert(id.into());
+            result.push(id.into());
+            Ok(())
+        }
+        let mut order = Vec::new();
+        let mut visited = BTreeSet::new();
+        let mut active = BTreeSet::new();
+        for id in roots {
+            visit(self, &id, &mut active, &mut visited, &mut order)?;
+        }
+        Ok(order)
+    }
+}
+
 impl Registry {
     pub fn open(root: Root) -> Result<Self> {
         let catalog: Catalog = serde_json::from_str(CATALOG)?;
         ensure!(catalog.schema == 1, "Unsupported tool catalog");
+        catalog.order(catalog.tools.keys().cloned())?;
         let mut config: Config = read_json(&root.path().join("config.json"))?.unwrap_or_default();
         if config.existing_root.is_none() {
             config.existing_root =
@@ -254,7 +318,8 @@ impl Registry {
         &self,
         repository: &Path,
     ) -> Result<(BTreeMap<String, Requirement>, BTreeMap<String, String>)> {
-        self.requirements_for(repository, None, false)
+        let (requirements, inputs, _) = self.requirements_for(repository, None, false, &[])?;
+        Ok((requirements, inputs))
     }
 
     fn requirements_for(
@@ -262,19 +327,37 @@ impl Registry {
         repository: &Path,
         revision: Option<&str>,
         verification: bool,
-    ) -> Result<(BTreeMap<String, Requirement>, BTreeMap<String, String>)> {
+        additional_tools: &[String],
+    ) -> Result<RepositoryRequirements> {
         let mut requirements = BTreeMap::<String, Requirement>::new();
         let mut inputs = BTreeMap::new();
+        let mut manifest_ids = BTreeSet::new();
         ensure!(
             repository.is_absolute() && repository.is_dir(),
             "Repository directory must be absolute and exist"
         );
+        let git = if revision.is_some() || repository.join(".git").exists() {
+            self.discover("git", &Requirement::default(), None)
+        } else {
+            None
+        };
+        let origin = git
+            .as_ref()
+            .filter(|_| repository.join(".git").exists())
+            .map(|git| local_origin(&git.executable, repository))
+            .transpose()?
+            .flatten();
         let source = if let Some(revision) = revision {
-            let git = self
-                .discover("git", &Requirement::default(), None)
+            let git = git
+                .as_ref()
                 .context("Git is required to read the selected commit")?;
-            inputs.insert("git-executable-sha256".into(), git.sha256);
-            Source::committed(repository, git.executable, revision, REPOSITORY_INPUTS)?
+            inputs.insert("git-executable-sha256".into(), git.sha256.clone());
+            Source::committed(
+                repository,
+                git.executable.clone(),
+                revision,
+                REPOSITORY_INPUTS,
+            )?
         } else {
             Source::working_tree(repository)
         };
@@ -287,6 +370,25 @@ impl Registry {
         };
         if let Some(manifest) = read("Cargo.toml", &mut inputs)? {
             let manifest: toml::Value = toml::from_str(&manifest)?;
+            if let Some(package) = manifest.get("package") {
+                let declared = package
+                    .get("repository")
+                    .and_then(toml::Value::as_str)
+                    .and_then(repository_id);
+                let named = package
+                    .get("name")
+                    .and_then(toml::Value::as_str)
+                    .and_then(|name| match name {
+                        "cirnet-cli" | "cirnet-toolchains" => {
+                            Self::profiles().iter().copied().find(|id| *id == name)
+                        }
+                        "cirnet-remote-native" => Some("cirnet-remote"),
+                        "cirnet-rules" => Some("cirnet-testing"),
+                        _ => None,
+                    });
+                manifest_ids.extend(declared);
+                manifest_ids.extend(named);
+            }
             let version = manifest
                 .get("package")
                 .and_then(|v| v.get("rust-version"))
@@ -356,6 +458,11 @@ impl Registry {
             read("Cargo.lock", &mut inputs)?;
         }
         if let Some(manifest) = read("go.mod", &mut inputs)? {
+            manifest_ids.extend(
+                manifest
+                    .lines()
+                    .find_map(|line| line.strip_prefix("module ").and_then(repository_id)),
+            );
             let minimum = manifest
                 .lines()
                 .find_map(|line| line.strip_prefix("go ").map(str::trim));
@@ -378,6 +485,12 @@ impl Registry {
         }
         if let Some(manifest) = read("package.json", &mut inputs)? {
             let parsed: serde_json::Value = serde_json::from_str(&manifest)?;
+            manifest_ids.extend(
+                parsed["repository"]["url"]
+                    .as_str()
+                    .or_else(|| parsed["repository"].as_str())
+                    .and_then(repository_id),
+            );
             requirements.insert(
                 "node".into(),
                 Requirement {
@@ -438,7 +551,17 @@ impl Registry {
                 );
             }
         }
-        match repository.file_name().and_then(|name| name.to_str()) {
+        let origin_id = origin.as_deref().and_then(repository_id);
+        ensure!(
+            manifest_ids.len() <= 1
+                && origin_id.is_none_or(|origin| manifest_ids.iter().all(|id| *id == origin)),
+            "CIRNET repository identity differs between the manifests and local Git origin"
+        );
+        let id = origin_id.or_else(|| manifest_ids.first().copied());
+        if let Some(origin) = origin_id {
+            inputs.insert("repository-origin".into(), digest(origin.as_bytes()));
+        }
+        match id {
             Some("cirnet-cli") => {
                 read("docs/en/index.md", &mut inputs)?;
                 requirements.entry("git".into()).or_default();
@@ -482,23 +605,34 @@ impl Registry {
             "No supported build requirements found in {}",
             repository.display()
         );
-        let mut pending: Vec<_> = requirements.keys().cloned().collect();
-        while let Some(id) = pending.pop() {
-            for dependency in &self.catalog.tools[&id].depends {
-                if let std::collections::btree_map::Entry::Vacant(entry) =
-                    requirements.entry(dependency.clone())
-                {
-                    entry.insert(Requirement::default());
-                    pending.push(dependency.clone());
-                }
-            }
+        ensure!(
+            additional_tools.len() <= 16,
+            "Too many additional tool requirements"
+        );
+        for tool in additional_tools {
+            requirements.entry(tool.clone()).or_default();
+        }
+        for tool in self.tool_order(requirements.keys().cloned())? {
+            requirements.entry(tool).or_default();
         }
         if let Some(rustc) = requirements.get("rustc").cloned()
             && let Some(cargo) = requirements.get_mut("cargo")
         {
             *cargo = rustc;
         }
-        Ok((requirements, inputs))
+        Ok((requirements, inputs, id))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn dependencies(&self, tool: &str) -> &[String] {
+        &self.catalog.tools[tool].depends
+    }
+
+    pub(crate) fn tool_order(
+        &self,
+        tools: impl IntoIterator<Item = String>,
+    ) -> Result<Vec<String>> {
+        self.catalog.order(tools)
     }
 
     pub fn inventory(&self) -> BTreeMap<String, Option<Identity>> {
@@ -538,8 +672,19 @@ impl Registry {
         revision: Option<&str>,
         verification: bool,
     ) -> Result<Environment> {
+        self.resolve_with(repo, revision, verification, &[])
+    }
+
+    pub fn resolve_with(
+        &self,
+        repo: &Path,
+        revision: Option<&str>,
+        verification: bool,
+        additional_tools: &[String],
+    ) -> Result<Environment> {
         let repository = repo.canonicalize().context("Open repository directory")?;
-        let (requirements, inputs) = self.requirements_for(&repository, revision, verification)?;
+        let (requirements, inputs, id) =
+            self.requirements_for(&repository, revision, verification, additional_tools)?;
         #[cfg(windows)]
         let mut kit = if ["msvc", "windows-sdk", "qt"]
             .iter()
@@ -620,6 +765,7 @@ impl Registry {
         }
         let fingerprint = digest(&serde_json::to_vec(&(
             &repository,
+            id,
             revision,
             verification,
             &inputs,
@@ -631,6 +777,7 @@ impl Registry {
         Ok(Environment {
             schema: 1,
             repository,
+            repository_id: id.map(str::to_owned),
             revision: revision.map(str::to_owned),
             inputs,
             tools,
@@ -695,8 +842,23 @@ impl Registry {
                         .canonicalize()
                         .ok()
                         .is_some_and(|path| path.starts_with(&folder))
+                        && receipt.entrypoints.iter().all(|(relative, expected)| {
+                            safe_relative(relative)
+                                && folder
+                                    .join(relative)
+                                    .canonicalize()
+                                    .ok()
+                                    .filter(|path| path.starts_with(&folder))
+                                    .and_then(|path| file_digest(&path).ok())
+                                    .as_ref()
+                                    == Some(expected)
+                        })
                     {
-                        paths.push((path, receipt.provider, Some(receipt.executable_sha256)));
+                        paths.push((
+                            path,
+                            receipt.provider,
+                            Some((receipt.executable_sha256, receipt.package_sha256)),
+                        ));
                     }
                 }
             }
@@ -758,7 +920,7 @@ impl Registry {
                     return None;
                 }
                 let sha256 = file_digest(&path).ok()?;
-                if expected.is_some_and(|value| value != sha256) {
+                if expected.as_ref().is_some_and(|(value, _)| value != &sha256) {
                     return None;
                 }
                 let version = self.probe(id, &path).ok()?;
@@ -772,6 +934,8 @@ impl Registry {
                     version,
                     sha256,
                     source,
+                    package_sha256: expected.and_then(|(_, package)| package),
+                    entrypoints: BTreeMap::new(),
                 })
             })
             .filter(select)
@@ -795,6 +959,7 @@ impl Registry {
         } else {
             wrapper.clone()
         };
+        let cli = cli.canonicalize().ok()?;
         let bytes = crate::store::capture(
             Command::new(&node.executable)
                 .arg(&cli)
@@ -812,6 +977,8 @@ impl Registry {
             sha256: file_digest(&wrapper).ok()?,
             executable: wrapper,
             source: "node_distribution".into(),
+            package_sha256: node.package_sha256.clone(),
+            entrypoints: BTreeMap::from([(cli.clone(), file_digest(&cli).ok()?)]),
         })
     }
 
@@ -901,6 +1068,8 @@ fn rust_component(id: &str, rustc: &Identity) -> Option<Identity> {
         version: rustc.version.clone(),
         sha256: file_digest(&component).ok()?,
         source: "rust_component".into(),
+        package_sha256: None,
+        entrypoints: BTreeMap::new(),
     })
 }
 
@@ -1023,6 +1192,57 @@ mod tests {
             assert!(!safe_relative(Path::new(path)), "{path}");
         }
         assert!(safe_relative(Path::new("bin/tool.exe")));
+    }
+
+    #[test]
+    fn orders_dependencies_and_rejects_invalid_catalogs() -> Result<()> {
+        let mut catalog: Catalog = serde_json::from_str(CATALOG)?;
+        assert_eq!(
+            catalog.order(["cargo-clippy".into(), "npm".into()])?,
+            ["rustc", "cargo", "cargo-clippy", "node", "npm"]
+        );
+        catalog
+            .tools
+            .get_mut("rustc")
+            .unwrap()
+            .depends
+            .push("cargo".into());
+        assert!(
+            catalog
+                .order(["cargo".into()])
+                .unwrap_err()
+                .to_string()
+                .contains("cycle")
+        );
+        catalog.tools.get_mut("rustc").unwrap().depends = vec!["unknown".into()];
+        assert!(
+            catalog
+                .order(["cargo".into()])
+                .unwrap_err()
+                .to_string()
+                .contains("unknown")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn accepts_only_canonical_repository_metadata() {
+        assert_eq!(
+            repository_id("git@github.com:CIRNETLAB/cirnet-cli.git"),
+            Some("cirnet-cli")
+        );
+        assert_eq!(
+            repository_id("https://github.com/cirnetlab/cirnet-interface"),
+            Some("cirnet-interface")
+        );
+        assert_eq!(
+            repository_id("https://github.com.example.invalid/cirnetlab/cirnet-cli"),
+            None
+        );
+        assert_eq!(
+            repository_id("https://github.com/cirnetlab/cirnet-cli/extra"),
+            None
+        );
     }
 
     #[test]

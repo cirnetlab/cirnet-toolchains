@@ -145,10 +145,12 @@ impl Manager {
                 repository,
                 revision,
                 verification,
-            } => Ok(serde_json::to_value(self.registry()?.resolve_for(
+                additional_tools,
+            } => Ok(serde_json::to_value(self.registry()?.resolve_with(
                 &repository,
                 revision.as_deref(),
                 verification,
+                &additional_tools,
             )?)?),
             Action::Preview {
                 profile,

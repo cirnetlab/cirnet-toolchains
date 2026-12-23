@@ -1,0 +1,8 @@
+{
+  "schema": 1,
+  "rustup": {
+    "version": "1.29.0",
+    "url": "https://static.rust-lang.org/rustup/archive/1.29.0/x86_64-pc-windows-msvc/rustup-init.exe",
+    "sha256": "86478e53f769379d7f0ebfa7c9aa97cb76ca92233f79aa2cc0dbee2efaac73c7"
+  }
+}

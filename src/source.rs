@@ -8,7 +8,7 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 
-use crate::store::capture;
+use crate::store::{capture, capture_status};
 
 const MAX_INPUT: usize = 16 * 1024 * 1024;
 
@@ -117,24 +117,53 @@ impl<'a> Source<'a> {
 
 impl Commit {
     fn command(&self, root: &Path) -> Command {
-        let mut command = Command::new(&self.git);
-        for (key, _) in env::vars_os().filter(|(key, _)| {
-            key.to_string_lossy()
-                .to_ascii_uppercase()
-                .starts_with("GIT_")
-        }) {
-            command.env_remove(key);
-        }
-        command
-            .env("GIT_NO_LAZY_FETCH", "1")
-            .env("GIT_NO_REPLACE_OBJECTS", "1")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env(
-                "GIT_CONFIG_GLOBAL",
-                if cfg!(windows) { "NUL" } else { "/dev/null" },
-            )
-            .stdin(Stdio::null())
-            .current_dir(root);
-        command
+        git_command(&self.git, root)
     }
+}
+
+pub(crate) fn local_origin(git: &Path, root: &Path) -> Result<Option<String>> {
+    let (status, bytes) = capture_status(
+        git_command(git, root).args([
+            "config",
+            "--local",
+            "--no-includes",
+            "--get-all",
+            "remote.origin.url",
+        ]),
+        16 * 1024,
+    )?;
+    if status.code() == Some(1) {
+        return Ok(None);
+    }
+    ensure!(
+        status.success(),
+        "Cannot read the checkout's local Git origin"
+    );
+    let text = String::from_utf8(bytes)?;
+    let mut urls = text.lines();
+    let url = urls.next().context("Empty Git origin")?;
+    ensure!(urls.next().is_none(), "Multiple Git origin URLs");
+    Ok(Some(url.to_owned()))
+}
+
+fn git_command(git: &Path, root: &Path) -> Command {
+    let mut command = Command::new(git);
+    for (key, _) in env::vars_os().filter(|(key, _)| {
+        key.to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("GIT_")
+    }) {
+        command.env_remove(key);
+    }
+    command
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env(
+            "GIT_CONFIG_GLOBAL",
+            if cfg!(windows) { "NUL" } else { "/dev/null" },
+        )
+        .stdin(Stdio::null())
+        .current_dir(root);
+    command
 }

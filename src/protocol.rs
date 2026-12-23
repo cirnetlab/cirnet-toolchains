@@ -38,6 +38,8 @@ pub enum Action {
         revision: Option<String>,
         #[serde(default)]
         verification: bool,
+        #[serde(default)]
+        additional_tools: Vec<String>,
     },
     Preview {
         profile: Profile,

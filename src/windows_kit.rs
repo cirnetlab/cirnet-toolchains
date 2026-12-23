@@ -248,5 +248,7 @@ fn identity(tool: &str, path: &Path, version: &str) -> Option<Identity> {
         sha256: file_digest(&executable).ok()?,
         executable,
         source: "windows_kit".into(),
+        package_sha256: None,
+        entrypoints: BTreeMap::new(),
     })
 }

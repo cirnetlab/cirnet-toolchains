@@ -4,10 +4,12 @@ param(
     [string]$Root = $(if ($env:CIRNET_TOOLCHAINS_ROOT) { $env:CIRNET_TOOLCHAINS_ROOT } else { Join-Path $env:LOCALAPPDATA 'CIRNETLAB/Toolchains' }),
     [string]$ExistingRoot,
     [string]$ManagedRoot,
+    [string[]]$Repository,
+    [Parameter(ParameterSetName = 'Prebuilt')][string]$PrebuiltVersion,
     [Parameter(Mandatory, ParameterSetName = 'Prebuilt')][string]$Prebuilt,
     [Parameter(Mandatory, ParameterSetName = 'Prebuilt')][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$PrebuiltSha256,
-    [Parameter(ParameterSetName = 'Source')][string]$Rustup,
-    [Parameter(ParameterSetName = 'Source')][ValidatePattern('^[a-fA-F0-9]{64}$')][string]$RustupSha256,
+    [string]$Rustup,
+    [ValidatePattern('^[a-fA-F0-9]{64}$')][string]$RustupSha256,
     [switch]$Offline,
     [switch]$StartService
 )
@@ -38,6 +40,8 @@ $oldRoot = $env:CIRNET_TOOLCHAINS_ROOT
 $oldManagedRoot = $env:CIRNET_TOOLCHAINS_MANAGED_ROOT
 $oldPath = $env:PATH
 $oldRustupAuto = $env:RUSTUP_AUTO_INSTALL
+$oldDist = $env:RUSTUP_DIST_SERVER
+$oldUpdate = $env:RUSTUP_UPDATE_ROOT
 $env:RUSTUP_AUTO_INSTALL = '0'
 
 function Assert-Hash([string]$File, [string]$Expected) {
@@ -75,6 +79,77 @@ function Resolve-VerifiedArtifact([string]$Source, [string]$Expected, [switch]$A
     }
 }
 
+function Install-PinnedRust([string]$Channel, [string[]]$Components) {
+    if ($Channel -notmatch '^\d+\.\d+\.\d+$') { throw 'A numeric Rust channel is required for automatic setup.' }
+    if ($Offline) { throw 'Provision the selected Rust toolchain before running offline setup.' }
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+    if (![IO.File]::Exists($vswhere) -or !(& $vswhere -latest -products '*' -version '[17.0,18.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)) {
+        throw 'Install Visual Studio 2022 C++ Build Tools and the Windows SDK in the publisher installer, then rerun Setup.ps1.'
+    }
+    if ([bool]$Rustup -ne [bool]$RustupSha256) { throw 'Specify both Rustup and RustupSha256.' }
+    $pin = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'registry/bootstrap.json') | ConvertFrom-Json
+    if ($pin.schema -ne 1 -or $pin.rustup.sha256 -cnotmatch '^[a-f0-9]{64}$') { throw 'Invalid Rustup bootstrap pin.' }
+    $artifact = if ($Rustup) { $Rustup } else { $pin.rustup.url }
+    $hash = if ($Rustup) { $RustupSha256 } else { $pin.rustup.sha256 }
+    $env:RUSTUP_HOME = Join-Path $Root 'bootstrap/rustup'
+    $env:CARGO_HOME = Join-Path $Root 'bootstrap/cargo'
+    $env:RUSTUP_DIST_SERVER = 'https://static.rust-lang.org'
+    $env:RUSTUP_UPDATE_ROOT = 'https://static.rust-lang.org/rustup'
+    $runner = Join-Path $env:CARGO_HOME 'bin/rustup.exe'
+    if (![IO.File]::Exists($runner)) {
+        $verified = Resolve-VerifiedArtifact $artifact $hash -AllowDownload
+        $installer = Join-Path $Root ('bootstrap/rustup-init-' + $hash.ToLowerInvariant() + '.exe')
+        $null = [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($installer))
+        if (![IO.File]::Exists($installer)) { [IO.File]::Copy($verified, $installer) }
+        Assert-Hash $installer $hash
+        & $installer -y --no-modify-path --default-host x86_64-pc-windows-msvc --default-toolchain none --profile minimal | Out-Host
+        if ($LASTEXITCODE -ne 0 -or ![IO.File]::Exists($runner)) { throw 'Rustup initialization failed.' }
+    }
+    $target = "$Channel-x86_64-pc-windows-msvc"
+    $arguments = @('toolchain','install',$target,'--profile','minimal','--no-self-update')
+    foreach ($component in $Components) { $arguments += @('--component', $component) }
+    & $runner @arguments | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw "Rust toolchain $target could not be provisioned." }
+    Join-Path $env:RUSTUP_HOME "toolchains/$target/bin/cargo.exe"
+}
+
+function Invoke-ToolchainsRequest([hashtable]$Request) {
+    $json = @{version=1; request=$Request} | ConvertTo-Json -Depth 10 -Compress
+    $utf8 = [Text.UTF8Encoding]::new($false)
+    $info = [Diagnostics.ProcessStartInfo]::new($exe, 'request --start')
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardInput = $true
+    $info.RedirectStandardOutput = $true
+    $info.StandardOutputEncoding = $utf8
+    $process = [Diagnostics.Process]::Start($info)
+    try {
+        $bytes = $utf8.GetBytes($json)
+        $process.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
+        $process.StandardInput.Close()
+        $output = $process.StandardOutput.ReadToEndAsync()
+        if (!$process.WaitForExit(90000)) {
+            $process.Kill()
+            throw 'Toolchains request timed out.'
+        }
+        $reply = $output.GetAwaiter().GetResult() | ConvertFrom-Json
+        if ($process.ExitCode -ne 0 -or !$reply.ok) { throw "Toolchains request failed. $($reply.error.message)" }
+        $reply.result
+    } finally { $process.Dispose() }
+}
+
+function Update-ToolchainsJson([string]$Path, $Value) {
+    $temporary = Join-Path $Root ([guid]::NewGuid().ToString('N') + '.tmp')
+    try {
+        [IO.File]::WriteAllText($temporary, ($Value | ConvertTo-Json -Depth 32))
+        if ([IO.File]::Exists($Path)) {
+            [IO.File]::Replace($temporary, $Path, "$Path.before-" + [guid]::NewGuid().ToString('N'))
+        } else { [IO.File]::Move($temporary, $Path) }
+    } finally {
+        if (Test-Path -LiteralPath $temporary) { Remove-Item -LiteralPath $temporary }
+    }
+}
+
 function Test-Rust([string]$Cargo, [string]$Channel) {
     if (!$Cargo -or !(Test-Path -LiteralPath $Cargo -PathType Leaf)) { return $false }
     $version = & $Cargo --version
@@ -82,13 +157,27 @@ function Test-Rust([string]$Cargo, [string]$Channel) {
 }
 
 try {
+    $sourcePin = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'rust-toolchain.toml')
+    $channel = [regex]::Match($sourcePin, '(?m)^channel = "(\d+\.\d+\.\d+)"\r?$').Groups[1].Value
+    if (!$channel) { throw 'The pinned Rust channel is missing.' }
+    $version = [regex]::Match((Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'Cargo.toml')),
+        '(?m)^version = "([^"]+)"\r?$').Groups[1].Value
+    if (!$version) { throw 'The Toolchains client version is missing.' }
+    $clientRecord = Join-Path $Root 'client.json'
+    $selected = if ([IO.File]::Exists($clientRecord)) { Get-Content -Raw -LiteralPath $clientRecord | ConvertFrom-Json }
     if ($PSCmdlet.ParameterSetName -eq 'Prebuilt') {
         $source = Resolve-VerifiedArtifact $Prebuilt $PrebuiltSha256 -AllowDownload:(!$Offline)
         $sha256 = $PrebuiltSha256.ToLowerInvariant()
+        if ($PrebuiltVersion) { $version = $PrebuiltVersion }
+        $sourceKind = 'prebuilt'
+    } elseif ($selected -and $selected.schema -eq 1 -and $selected.kind -eq 'prebuilt' -and $selected.version -eq $version -and
+        $selected.sha256 -cmatch '^[a-f0-9]{64}$') {
+        $sha256 = $selected.sha256
+        $source = Join-Path $Root "clients/$sha256/cirnet-toolchains.exe"
+        Assert-Hash $source $sha256
+        $sourceKind = 'prebuilt'
     } else {
-        $channel = [regex]::Match((Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'rust-toolchain.toml')),
-            '(?m)^channel = "(\d+\.\d+\.\d+)"\r?$').Groups[1].Value
-        if (!$channel) { throw 'The pinned Rust channel is missing.' }
+        $sourceKind = 'source'
         $rustHome = Join-Path $Root 'bootstrap/rustup'
         $cargoHome = Join-Path $Root 'bootstrap/cargo'
         $localCargo = Join-Path $rustHome "toolchains/$channel-x86_64-pc-windows-msvc/bin/cargo.exe"
@@ -102,17 +191,8 @@ try {
             } elseif ($cargo -and (Test-Rust $cargo.Source $channel)) {
                 $cargoPath = $cargo.Source
             } else {
-                if ($Offline) { throw 'Use a verified prebuilt executable or an already provisioned Rust toolchain for offline bootstrap.' }
-                if (!$Rustup -or !$RustupSha256) { throw 'Supply a reviewed rustup-init file or HTTPS URL with its SHA-256, or use a verified prebuilt executable.' }
-                $rustupPath = Resolve-VerifiedArtifact $Rustup $RustupSha256 -AllowDownload
-                $rustupExe = Join-Path $Root ('bootstrap/rustup-init-' + $RustupSha256.ToLowerInvariant() + '.exe')
-                if (![IO.File]::Exists($rustupExe)) { [IO.File]::Copy($rustupPath, $rustupExe) }
-                Assert-Hash $rustupExe $RustupSha256
-                $env:RUSTUP_HOME = $rustHome
-                $env:CARGO_HOME = $cargoHome
-                & $rustupExe -y --no-modify-path --default-host x86_64-pc-windows-msvc --default-toolchain $channel --profile minimal --component rustfmt --component clippy
-                if ($LASTEXITCODE -ne 0 -or !(Test-Rust $localCargo $channel)) { throw 'Rust provisioning failed.' }
-                $cargoPath = $localCargo
+                $cargoPath = Install-PinnedRust $channel @('rustfmt','clippy')
+                if (!(Test-Rust $cargoPath $channel)) { throw 'Rust provisioning failed.' }
             }
 
             if ($env:VSCMD_ARG_TGT_ARCH -ne 'x64') {
@@ -164,6 +244,11 @@ try {
         }
     }
     Assert-Hash $exe $sha256
+    $reported = & $exe --version
+    if ($LASTEXITCODE -ne 0 -or $reported -cne "cirnet-toolchains $version") { throw 'The reviewed Toolchains executable reports a different version.' }
+    if (!$selected -or $selected.sha256 -ne $sha256 -or $selected.kind -ne $sourceKind -or $selected.version -ne $version) {
+        Update-ToolchainsJson $clientRecord @{schema=1; kind=$sourceKind; version=$version; sha256=$sha256}
+    }
 
     $config = Join-Path $Root 'config.json'
     if ($ManagedRoot) {
@@ -173,6 +258,9 @@ try {
     $settings = if ([IO.File]::Exists($config)) {
         Get-Content -Raw -LiteralPath $config | ConvertFrom-Json
     } else { [pscustomobject]@{} }
+    if ($Repository -and !$ManagedRoot -and !$settings.managed_root -and $ExistingRoot -and (Test-Path -LiteralPath $ExistingRoot -PathType Container)) {
+        $ManagedRoot = [IO.Path]::GetFullPath($ExistingRoot)
+    }
     $configChanged = $false
     foreach ($entry in @(@{key='existing_root'; value=$ExistingRoot}, @{key='managed_root'; value=$ManagedRoot})) {
         if (!$entry.value) { continue }
@@ -205,12 +293,56 @@ try {
     $env:CIRNET_TOOLCHAINS_ROOT = $Root
     if ($ManagedRoot) { $env:CIRNET_TOOLCHAINS_MANAGED_ROOT = $ManagedRoot }
     $service = $null
-    if ($StartService) {
-        $request = '{"version":1,"request":{"action":"status"}}'
-        $service = ($request | & $exe request --start | ConvertFrom-Json)
-        if ($LASTEXITCODE -ne 0 -or !$service.ok) { throw "Toolchains service start failed. $($service.error.message)" }
+    $results = @()
+    if ($StartService -or $Repository) { $service = Invoke-ToolchainsRequest @{action='status'} }
+    foreach ($checkout in $Repository) {
+        $path = (Resolve-Path -LiteralPath $checkout).ProviderPath
+        $profile = @{repository=$path}
+        $preview = @{action='preview'; profile=$profile; operation='setup'; offline=[bool]$Offline}
+        $plan = Invoke-ToolchainsRequest $preview
+        $rust = $plan.environment.missing.rustc
+        $rustMissing = @($plan.environment.missing.PSObject.Properties.Name | Where-Object { $_ -in 'rustc','cargo','rustfmt','cargo-clippy','rust-src','llvm-tools-preview' })
+        if ($rustMissing.Count -and !$Offline -and !$plan.environment.missing.msvc -and !$plan.environment.missing.'windows-sdk') {
+            $installedRust = $plan.environment.tools | Where-Object tool -EQ 'rustc'
+            $wanted = if ($rust.exact) { $rust.exact } elseif ($installedRust) { $installedRust.version } else { $channel }
+            if ($rust.minimum -and [version]$rust.minimum -gt [version]$wanted) {
+                throw 'The repository requires a newer Rust version. Pin the exact toolchain in rust-toolchain.toml.'
+            }
+            $components = @(foreach ($step in $plan.steps) {
+                switch ($step.tool) {
+                    'cargo-clippy' { 'clippy' }
+                    'rustfmt' { 'rustfmt' }
+                    'rust-src' { 'rust-src' }
+                    'llvm-tools-preview' { 'llvm-tools-preview' }
+                }
+            })
+            $null = Install-PinnedRust $wanted $components
+            $plan = Invoke-ToolchainsRequest $preview
+        }
+        $installerReview = @($plan.steps | Where-Object requires_approval)
+        if ($installerReview.Count) {
+            Write-Warning "$path has provisioning steps that require individual approval. Review the plan and submit it with cnl tools setup."
+            $results += [pscustomobject]@{ repository=$path; preview=$plan; ownerActions=$installerReview; ready=$false }
+            continue
+        }
+        $job = Invoke-ToolchainsRequest @{
+            action='submit'; profile=$profile; operation='setup'; offline=[bool]$Offline
+            preview=$plan.fingerprint; allow_installer=$false
+        }
+        $deadline = [DateTime]::UtcNow.AddMinutes(45)
+        do {
+            if ([DateTime]::UtcNow -gt $deadline) { throw "Toolchains setup job $($job.id) is still running. Use cnl tools job to reconnect." }
+            Start-Sleep -Milliseconds 500
+            $job = Invoke-ToolchainsRequest @{action='job'; id=$job.id}
+        } while ($job.phase -in @('queued','running','cancelling'))
+        $owners = @($plan.steps | Where-Object owner_action)
+        if ($job.phase -ne 'succeeded') {
+            Write-Warning "Setup for $path ended with job $($job.id) $($job.phase). $($job.error)"
+            foreach ($step in $owners) { Write-Warning $step.owner_action }
+        }
+        $results += [pscustomobject]@{ repository=$path; job=$job; ownerActions=$owners; ready=($job.phase -eq 'succeeded') }
     }
-    [pscustomobject]@{ executable = $exe; sha256 = $sha256; root = $Root; managedRoot = $settings.PSObject.Properties['managed_root'].Value; service = $service }
+    [pscustomobject]@{ executable=$exe; version=$version; sha256=$sha256; root=$Root; managedRoot=$settings.managed_root; service=$service; repositories=$results }
 } finally {
     if ($msvcEnvironment) {
         foreach ($item in $msvcEnvironment.GetEnumerator()) { [Environment]::SetEnvironmentVariable($item.Key, $item.Value) }
@@ -223,5 +355,7 @@ try {
     $env:CARGO_BUILD_BUILD_DIR = $oldBuild
     $env:PATH = $oldPath
     $env:RUSTUP_AUTO_INSTALL = $oldRustupAuto
+    $env:RUSTUP_DIST_SERVER = $oldDist
+    $env:RUSTUP_UPDATE_ROOT = $oldUpdate
     $lock.Dispose()
 }

@@ -212,15 +212,13 @@ pub(crate) fn preview(
     offline: bool,
 ) -> Result<Plan> {
     let environment = registry.resolve(&profile.repository)?;
-    let (requirements, _) = registry.requirements(&environment.repository)?;
+    let (mut requirements, _) = registry.requirements(&environment.repository)?;
+    let order = registry.tool_order(requirements.keys().cloned())?;
     let mut steps = Vec::new();
-    let mut requirements: Vec<_> = requirements.into_iter().collect();
-    requirements.sort_by_key(|(tool, _)| match tool.as_str() {
-        "rustc" => 0,
-        "cargo" | "node" => 1,
-        _ => 2,
-    });
-    for (tool, requirement) in requirements {
+    for tool in order {
+        let requirement = requirements
+            .remove(&tool)
+            .context("Tool requirement is absent from the plan")?;
         let node_will_install = steps
             .iter()
             .any(|step: &Step| step.tool == "node" && step.disposition == "install");
@@ -237,7 +235,7 @@ pub(crate) fn preview(
             .filter(|package| requirement.accepts(&package.version))
             .max_by_key(|package| version_tuple(&package.version))
             .cloned();
-        let (disposition, package) = match (installed, package) {
+        let (mut disposition, mut package) = match (installed, package) {
             (Some(_), _) if operation == Operation::Verify => ("verify", None),
             (None, _) if operation == Operation::Verify => ("missing", None),
             (None, _) if tool == "npm" && node_will_install => ("bundled", None),
@@ -261,6 +259,17 @@ pub(crate) fn preview(
             (None, Some(package)) => ("install", Some(package)),
             (None, None) => ("manual", None),
         };
+        if disposition == "install"
+            && registry.dependencies(&tool).iter().any(|dependency| {
+                steps.iter().any(|step| {
+                    step.tool == *dependency
+                        && matches!(step.disposition, "manual" | "missing" | "blocked")
+                })
+            })
+        {
+            disposition = "blocked";
+            package = None;
+        }
         let requires_approval = package.as_ref().is_some_and(Package::requires_approval);
         let owner_action = matches!(disposition, "manual" | "missing").then(|| owner_action(&tool));
         steps.push(Step {
@@ -506,6 +515,27 @@ fn install(
         "Expected {} but provider reported {found}",
         package.version
     );
+    let mut entrypoints = std::collections::BTreeMap::new();
+    if tool == "node" {
+        let bin = executable
+            .parent()
+            .context("Node package has no executable directory")?;
+        for descendant in [
+            "npm.cmd",
+            "node_modules/npm/bin/npm-cli.js",
+            "node_modules/npm/package.json",
+        ] {
+            let relative = bin.join(descendant);
+            let path = installed.join(&relative);
+            if path.is_file() {
+                ensure!(
+                    path.canonicalize()?.starts_with(&installed),
+                    "Node entry point escaped its package"
+                );
+                entrypoints.insert(relative, file_digest(&path)?);
+            }
+        }
+    }
     let receipt = Receipt {
         schema: 1,
         tool: tool.into(),
@@ -514,6 +544,7 @@ fn install(
         executable_sha256: file_digest(&binary)?,
         provider: provider.into(),
         package_sha256: sha256,
+        entrypoints,
     };
     checkpoint(stop)?;
     write_json(&installed.join("receipt.json"), &receipt)?;
