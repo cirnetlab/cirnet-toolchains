@@ -1124,13 +1124,12 @@ fn workspace_outcome(summary: &Value, phases: impl IntoIterator<Item = Phase>) -
         json!(failed + summary["failed_repositories"].as_u64().unwrap_or_default());
     result["not_queued_repositories"] =
         json!(planned.saturating_sub(ready + pending + blocked + failed));
-    result["ready"] = json!(
-        ready > 0
-            && ready == planned
-            && summary["repository_errors"] == 0
-            && summary["blocked_discovery"] == 0
-            && summary["unconfigured_repositories"] == 0
-    );
+    let provisioning_succeeded = ready > 0
+        && ready == planned
+        && summary["repository_errors"] == 0
+        && summary["blocked_discovery"] == 0;
+    result["provisioning_succeeded"] = json!(provisioning_succeeded);
+    result["ready"] = json!(provisioning_succeeded && summary["unconfigured_repositories"] == 0);
     result
 }
 
@@ -1258,21 +1257,30 @@ fn workspace_readiness_requires_every_configured_checkout_and_no_unconfigured_ch
         "planned_repositories": 2, "repository_errors": 0, "blocked_discovery": 0,
         "unconfigured_repositories": 1, "skipped": 1,
     });
-    assert_eq!(
-        workspace_outcome(&summary, [Phase::Succeeded, Phase::Succeeded])["ready"],
-        false
-    );
+    let configured = workspace_outcome(&summary, [Phase::Succeeded, Phase::Succeeded]);
+    assert_eq!(configured["provisioning_succeeded"], true);
+    assert_eq!(configured["ready"], false);
     summary["unconfigured_repositories"] = 0.into();
     let partial = workspace_outcome(&summary, [Phase::Succeeded, Phase::Blocked]);
+    assert_eq!(partial["provisioning_succeeded"], false);
     assert_eq!(partial["ready"], false);
     assert_eq!(partial["ready_repositories"], 1);
     assert_eq!(partial["blocked_repositories"], 1);
-    assert_eq!(
-        workspace_outcome(&summary, [Phase::Succeeded])["not_queued_repositories"],
-        1
-    );
+    let incomplete = workspace_outcome(&summary, [Phase::Succeeded]);
+    assert_eq!(incomplete["provisioning_succeeded"], false);
+    assert_eq!(incomplete["not_queued_repositories"], 1);
     assert_eq!(
         workspace_outcome(&summary, [Phase::Succeeded, Phase::Succeeded])["ready"],
         true
     );
+    for phase in [Phase::Failed, Phase::Cancelled, Phase::Running] {
+        let outcome = workspace_outcome(&summary, [Phase::Succeeded, phase]);
+        assert_eq!(outcome["provisioning_succeeded"], false);
+    }
+    for field in ["repository_errors", "blocked_discovery"] {
+        summary[field] = 1.into();
+        let outcome = workspace_outcome(&summary, [Phase::Succeeded, Phase::Succeeded]);
+        assert_eq!(outcome["provisioning_succeeded"], false);
+        summary[field] = 0.into();
+    }
 }

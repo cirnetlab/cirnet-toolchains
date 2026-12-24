@@ -445,14 +445,6 @@ pub fn run(args: &[String]) -> Result<()> {
     let jobs = submitted["jobs"]
         .as_array()
         .context("No submitted job list")?;
-    let unresolved = submitted["summary"]["unconfigured_repositories"]
-        .as_u64()
-        .unwrap_or_default();
-    if unresolved > 0 {
-        println!(
-            "{unresolved} automatically discovered checkout(s) had no declared or detectable Toolchains requirements and were not provisioned."
-        );
-    }
     let mut tools = BTreeSet::new();
     for job in jobs {
         let id = job["id"].as_u64().context("Invalid workspace job ID")?;
@@ -483,6 +475,7 @@ pub fn run(args: &[String]) -> Result<()> {
     }
     let status = if jobs.is_empty() {
         let mut summary = submitted["summary"].clone();
+        summary["provisioning_succeeded"] = json!(false);
         summary["ready"] = json!(false);
         summary
     } else {
@@ -501,9 +494,15 @@ pub fn run(args: &[String]) -> Result<()> {
     };
     println!("Workspace outcome {status}");
     ensure!(
-        status["ready"] == true && submitted["failed_to_queue"] == 0,
-        "Workspace is not fully ready. Review unconfigured checkouts, blocked or failed jobs, and any remaining requirements."
+        status["provisioning_succeeded"] == true && submitted["failed_to_queue"] == 0,
+        "Workspace provisioning did not complete. Review discovery errors, unsupported requirements, and unfinished jobs."
     );
+    if status["ready"] == false {
+        println!(
+            "Provisioning completed for {} configured checkout(s). Workspace readiness is incomplete because {} checkout(s) have no declared or detectable requirements. Review the workspace preview for their names.",
+            status["ready_repositories"], status["unconfigured_repositories"]
+        );
+    }
     Ok(())
 }
 
