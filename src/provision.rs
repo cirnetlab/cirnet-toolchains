@@ -894,14 +894,24 @@ fn install(
                 .context("Source requires a compatible, installed Rust toolchain")?;
             let mut command = Command::new(&cargo.executable);
             environment.apply(&mut command)?;
+            let target = stage.path().join("target");
+            #[cfg(windows)]
+            let target = {
+                // MSVC cannot link Cargo outputs with a verbatim drive prefix.
+                // The staging directory is already validated as a local drive path.
+                let path = target
+                    .to_str()
+                    .context("Cargo build directory must be UTF-8")?;
+                Path::new(path.strip_prefix(r"\\?\").unwrap_or(path))
+            };
             command
                 .args(["install", "--locked", "--path"])
                 .arg(source)
                 .arg("--root")
                 .arg(stage.path())
                 .current_dir(stage.path())
-                .env("CARGO_TARGET_DIR", stage.path().join("target"))
-                .env("CARGO_BUILD_BUILD_DIR", stage.path().join("target"));
+                .env("CARGO_TARGET_DIR", target.as_os_str())
+                .env("CARGO_BUILD_BUILD_DIR", target.as_os_str());
             if offline {
                 command.arg("--offline");
             }
@@ -1691,6 +1701,19 @@ pub fn provider_worker() -> Result<()> {
 
 #[cfg(windows)]
 fn run(command: &Command, stop: &AtomicBool, limit: Duration, log: &mut File) -> Result<()> {
+    let mut worker = Command::new(std::env::current_exe()?);
+    worker.arg("__provider-worker");
+    run_windows_worker(&mut worker, command, stop, limit, log)
+}
+
+#[cfg(windows)]
+fn run_windows_worker(
+    worker: &mut Command,
+    command: &Command,
+    stop: &AtomicBool,
+    limit: Duration,
+    log: &mut File,
+) -> Result<()> {
     checkpoint(stop)?;
     let arguments = command
         .get_args()
@@ -1750,8 +1773,7 @@ fn run(command: &Command, stop: &AtomicBool, limit: Duration, log: &mut File) ->
         } != 0,
         "Unable to set installer job limits"
     );
-    let mut child = Command::new(std::env::current_exe()?)
-        .arg("__provider-worker")
+    let mut child = worker
         .stdin(Stdio::piped())
         .stdout(capture.try_clone()?)
         .stderr(capture.try_clone()?)
@@ -1771,24 +1793,31 @@ fn run(command: &Command, stop: &AtomicBool, limit: Duration, log: &mut File) ->
         .write_all(&invocation)?;
     let until = Instant::now() + limit;
     let result = loop {
-        if stop.load(Ordering::Acquire)
-            || Instant::now() >= until
-            || capture.metadata()?.len() > 1024 * 1024
-        {
-            drop(job);
-            let _ = child.wait();
-            bail!("Provider cancelled, timed out or exceeded the output limit");
+        if stop.load(Ordering::Acquire) {
+            break Err(anyhow::anyhow!("Provider cancelled"));
+        }
+        if Instant::now() >= until {
+            break Err(anyhow::anyhow!("Provider timed out"));
+        }
+        if capture.metadata()?.len() > 1024 * 1024 {
+            break Err(anyhow::anyhow!("Provider exceeded the output limit"));
         }
         if let Some(status) = child.try_wait()? {
-            break status;
+            break Ok(status);
         }
         thread::sleep(Duration::from_millis(50));
     };
     drop(job);
+    if result.is_err() {
+        child
+            .wait()
+            .context("Reap provider worker after termination")?;
+    }
     use std::io::Seek;
     (&capture).rewind()?;
     io::copy(&mut capture.take(1024 * 1024), log)?;
-    ensure!(result.success(), "Provider failed with {result}");
+    let status = result?;
+    ensure!(status.success(), "Provider failed with {status}");
     Ok(())
 }
 
@@ -1798,6 +1827,138 @@ use crate::linux_worker::run;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    mod windows_worker {
+        use super::*;
+        use windows_sys::Win32::{
+            Foundation::{ERROR_INVALID_PARAMETER, WAIT_OBJECT_0},
+            System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+        };
+
+        const ROLE: &str = "CIRNET_TOOLCHAINS_TEST_WORKER_ROLE";
+
+        fn fixture(role: &str) -> Result<Command> {
+            let mut command = Command::new(std::env::current_exe()?);
+            command
+                .args([
+                    "--exact",
+                    "provision::tests::windows_worker::fixture_process",
+                    "--nocapture",
+                ])
+                .env(ROLE, role);
+            Ok(command)
+        }
+
+        fn wait_for_pid(path: &Path) -> Result<u32> {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Ok(value) = fs::read_to_string(path)
+                    && let Ok(pid) = value.parse()
+                {
+                    return Ok(pid);
+                }
+                ensure!(
+                    Instant::now() < deadline,
+                    "{} did not start",
+                    path.display()
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+
+        fn assert_stopped(pid: u32) -> Result<()> {
+            // SAFETY: The fixture owns the PID and the handle is closed once below.
+            let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+            if process.is_null() {
+                let error = io::Error::last_os_error();
+                ensure!(
+                    error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32),
+                    "Could not inspect fixture process {pid}: {error}"
+                );
+                return Ok(());
+            }
+            let status = unsafe { WaitForSingleObject(process, 3_000) };
+            unsafe { CloseHandle(process) };
+            ensure!(
+                status == WAIT_OBJECT_0,
+                "Fixture process {pid} survived cleanup"
+            );
+            Ok(())
+        }
+
+        #[test]
+        fn fixture_process() -> Result<()> {
+            match std::env::var(ROLE).as_deref() {
+                Ok("worker") => provider_worker(),
+                Ok("descendant") => {
+                    fs::write("descendant.pid", std::process::id().to_string())?;
+                    thread::sleep(Duration::from_secs(30));
+                    Ok(())
+                }
+                Ok("provider" | "provider-exits") => {
+                    fs::write("provider.pid", std::process::id().to_string())?;
+                    let mut descendant = fixture("descendant")?.spawn()?;
+                    wait_for_pid(Path::new("descendant.pid"))?;
+                    if std::env::var(ROLE).as_deref() == Ok("provider") {
+                        descendant.wait()?;
+                    }
+                    Ok(())
+                }
+                _ => Ok(()),
+            }
+        }
+
+        #[test]
+        fn provider_timeout_cancellation_and_exit_reap_the_process_tree() -> Result<()> {
+            for (role, expected_error) in [
+                ("provider", Some("Provider timed out")),
+                ("provider", Some("Provider cancelled")),
+                ("provider-exits", None),
+            ] {
+                let dir = tempfile::tempdir()?;
+                let mut log = tempfile::tempfile()?;
+                let stop = AtomicBool::new(false);
+                let mut provider = fixture(role)?;
+                provider.current_dir(dir.path());
+                let duration = if expected_error == Some("Provider timed out") {
+                    Duration::from_secs(4)
+                } else {
+                    Duration::from_secs(10)
+                };
+                let start = Instant::now();
+                let result = thread::scope(|scope| -> Result<_> {
+                    let cancellation = (expected_error == Some("Provider cancelled")).then(|| {
+                        scope.spawn(|| -> Result<()> {
+                            let observed = wait_for_pid(&dir.path().join("descendant.pid"));
+                            stop.store(true, Ordering::Release);
+                            observed.map(|_| ())
+                        })
+                    });
+                    let result = run_windows_worker(
+                        &mut fixture("worker")?,
+                        &provider,
+                        &stop,
+                        duration,
+                        &mut log,
+                    );
+                    if let Some(cancellation) = cancellation {
+                        cancellation.join().expect("Cancel fixture panicked")?;
+                    }
+                    Ok(result)
+                })?;
+                match expected_error {
+                    Some(expected) => assert_eq!(result.unwrap_err().to_string(), expected),
+                    None => result?,
+                }
+                assert!(start.elapsed() < duration + Duration::from_secs(3));
+                for name in ["provider.pid", "descendant.pid"] {
+                    assert_stopped(wait_for_pid(&dir.path().join(name))?)?;
+                }
+            }
+            Ok(())
+        }
+    }
 
     #[test]
     fn staged_npm_lock_keeps_reviewed_pins_and_excludes_owner_assets() -> Result<()> {

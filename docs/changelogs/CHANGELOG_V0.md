@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Use MSVC-compatible build paths for reviewed Cargo source providers on Windows.
+- Distinguish provider cancellation, timeouts and output limits. Cover Windows process-tree cleanup with bounded fixtures.
+
 - Enforce companion tool constraints, dependency readiness, reviewed artifact provenance and final verification identities.
 - Report journal write failures as interruptions, preserve recovery records and bound Automatic Setup waits.
 
