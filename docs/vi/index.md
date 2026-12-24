@@ -28,6 +28,8 @@ Cả hai script bootstrap xác minh tệp thực thi và giao thức của dịc
 
 ## Thiết lập Windows x64
 
+Có thể bootstrap từ mã nguồn trong PowerShell thông thường. Setup tìm Visual Studio Build Tools và nạp môi trường trình biên dịch x64 cùng SDK cho bản build. Để chọn một bộ công cụ cụ thể đã cài, mở PowerShell từ x64 Native Tools Command Prompt của bộ đó rồi chạy Setup.
+
 Chọn thư mục cục bộ thuộc quyền người dùng để lưu client, các bản cài, bộ nhớ đệm, nhật ký và trạng thái JSON. Thư mục trạng thái mặc định là `%LOCALAPPDATA%\CIRNETLAB\Toolchains`. Dùng `-ManagedRoot` để chọn một thư mục cục bộ có sẵn như `tools-environment` của nhóm và `-ExistingRoot` để tìm các tệp thực thi hiện có. Các bản cài mới và gói tải về nằm trong thư mục con `.cirnet-toolchains` của thư mục quản lý. Tác vụ, nhật ký và client vẫn nằm ở thư mục trạng thái. Toolchains vẫn có thể tái sử dụng các bản cài và bộ nhớ đệm đã xác minh ở thư mục trạng thái. Bootstrap có thể suy ra đường dẫn từ cách bố trí checkout CIRNET thông thường. Chủ sở hữu tiếp tục quản lý các checkout mã nguồn và thư mục cài đặt hiện có.
 
 ```powershell

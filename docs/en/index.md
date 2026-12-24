@@ -28,6 +28,8 @@ Both bootstrap scripts confirm the candidate service's executable and protocol b
 
 ## Windows x64 setup
 
+Source bootstrap can run from an ordinary PowerShell session. Setup discovers Visual Studio Build Tools and loads the x64 compiler and SDK environment for the build. To use a specific installed toolset, run Setup from its x64 Native Tools Command Prompt by launching PowerShell from that prompt.
+
 Choose a user-owned local directory for managed clients, package generations, cache, logs and JSON state. The default state root is `%LOCALAPPDATA%\CIRNETLAB\Toolchains`. Set `-ManagedRoot` to an existing local directory such as the team's `tools-environment` and `-ExistingRoot` to discover its existing binaries. New package generations and downloads go under the managed root's `.cirnet-toolchains` directory. Jobs, logs and client binaries remain under the state root. Existing state-root generations and verified cache are still eligible for reuse. Bootstrap can infer the directory from a standard CIRNET checkout layout. Existing source checkouts and installation locations stay available to their owners.
 
 ```powershell

@@ -349,8 +349,29 @@ try {
                 $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
                 if (!$vs) { throw 'An x64 MSVC Build Tools installation is required for source bootstrap.' }
                 $dev = Join-Path $vs 'Common7/Tools/VsDevCmd.bat'
-                $settings = & (Join-Path $env:SystemRoot 'System32/cmd.exe') /d /s /c ('""' + $dev + '" -arch=amd64 -host_arch=amd64 >nul && set"')
-                if ($LASTEXITCODE -ne 0) { throw 'Could not initialize the MSVC build environment.' }
+                if (![IO.File]::Exists($dev)) { throw 'Visual Studio Build Tools is missing Common7/Tools/VsDevCmd.bat.' }
+                # cmd.exe /s strips the outer quotes. Pass them unchanged and expand the path in the child.
+                $cmd = Join-Path $env:SystemRoot 'System32/cmd.exe'
+                $arguments = '/d /s /v:off /c ""%CIRNET_BOOTSTRAP_VSDEVCMD%" -arch=amd64 -host_arch=amd64 >nul && set"'
+                $start = [Diagnostics.ProcessStartInfo]::new($cmd, $arguments)
+                $start.UseShellExecute = $false
+                $start.RedirectStandardOutput = $true
+                $start.EnvironmentVariables['CIRNET_BOOTSTRAP_VSDEVCMD'] = $dev
+                $process = [Diagnostics.Process]::Start($start)
+                try {
+                    $output = $process.StandardOutput.ReadToEndAsync()
+                    if (!$process.WaitForExit(120000)) {
+                        $process.Kill()
+                        throw 'Visual Studio x64 environment initialization timed out.'
+                    }
+                    if ($process.ExitCode -ne 0) {
+                        throw "Visual Studio x64 environment initialization failed (exit $($process.ExitCode))."
+                    }
+                    $settings = $output.GetAwaiter().GetResult() -split '\r?\n'
+                    if ($settings -notcontains 'VSCMD_ARG_TGT_ARCH=x64') {
+                        throw 'Visual Studio did not initialize the x64 target environment.'
+                    }
+                } finally { $process.Dispose() }
                 foreach ($line in $settings) {
                     if ($line -match '^(PATH|INCLUDE|LIB|LIBPATH|VCToolsInstallDir|WindowsSdkDir|WindowsSDKVersion)=(.*)$') {
                         $msvcEnvironment[$Matches[1]] = [Environment]::GetEnvironmentVariable($Matches[1])

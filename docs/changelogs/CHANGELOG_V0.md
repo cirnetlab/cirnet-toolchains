@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- Initialize MSVC from ordinary PowerShell sessions when the Visual Studio installation path contains spaces.
+
 - Recover retained storage before workspace resolution, defer client activation until the replacement service is ready, and keep Linux installation leases through provider cleanup.
 - Recognize canonical CIRNETLAB Git origins independent of repository names and add reviewed Linux Git, CPython and Qt providers.
 
