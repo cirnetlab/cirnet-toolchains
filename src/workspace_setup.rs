@@ -10,6 +10,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
 use crate::{
+    jobs::WorkspacePreviewChanged,
     protocol::{Action, Reply, Request, WorkspacePage, WorkspaceSection},
     registry::Registry,
     store::{Root, read_json, write_json},
@@ -59,6 +60,9 @@ fn discover_workspace(registry: &Registry, anchor: &Path) -> Result<Option<PathB
 
 fn checked(reply: Reply) -> Result<Value> {
     if let Some(error) = reply.error {
+        if error.code == "workspace_preview_changed" {
+            return Err(WorkspacePreviewChanged.into());
+        }
         bail!("{}", error.message);
     }
     reply.result.context("Toolchains returned no result")
@@ -97,10 +101,7 @@ fn wait_for_job(root: &Root, id: u64) -> Result<bool> {
 }
 
 fn bootstrap_git(root: &Root, offline: bool) -> Result<()> {
-    use crate::{
-        protocol::{Operation, Profile},
-        provision,
-    };
+    use crate::protocol::{Operation, Profile};
 
     let repository = root.path().join("bootstrap/discovery-prerequisites");
     fs::create_dir_all(&repository)?;
@@ -114,13 +115,16 @@ fn bootstrap_git(root: &Root, offline: bool) -> Result<()> {
         verification: false,
         additional_tools: vec!["git".into()],
     };
-    let plan = provision::preview(
-        &Registry::open(root.clone())?,
-        &profile,
-        Operation::Setup,
-        offline,
-    )?;
-    println!("{}", serde_json::to_string_pretty(&plan.steps)?);
+    let plan = checked(crate::call(
+        root,
+        &Request::new(Action::Preview {
+            profile: profile.clone(),
+            operation: Operation::Setup,
+            offline,
+        }),
+        true,
+    )?)?;
+    println!("{}", serde_json::to_string_pretty(&plan["steps"])?);
     let question = if cfg!(target_os = "linux") {
         "Approve building the reviewed Git source in user storage before workspace discovery?"
     } else {
@@ -133,7 +137,10 @@ fn bootstrap_git(root: &Root, offline: bool) -> Result<()> {
     let request = Request::new(Action::Submit {
         profile,
         operation: Operation::Setup,
-        preview: plan.fingerprint,
+        preview: plan["fingerprint"]
+            .as_str()
+            .context("Missing Git setup fingerprint")?
+            .into(),
         offline,
         allow_installer: cfg!(target_os = "linux"),
     });
@@ -361,92 +368,78 @@ pub fn run(args: &[String]) -> Result<()> {
         );
     }
     let review = |page| {
-        checked(crate::preview_request(Request::new(Action::Workspace {
+        let request = Request::new(Action::Workspace {
             root: workspace.clone(),
             repositories: repositories.clone(),
             preview: true,
             offline,
             page,
-        })))
+        });
+        // A plan intended for submission must use the same tool discovery context as the queue.
+        checked(if preview {
+            crate::preview_request(request)
+        } else {
+            crate::call(&root, &request, true)?
+        })
     };
-    let fingerprint = if let Some(fingerprint) = approved {
-        fingerprint
-    } else {
-        let mut report = review(None)?;
-        let fingerprint = report["fingerprint"]
-            .as_str()
-            .context("Missing workspace fingerprint")?
-            .to_owned();
-        println!("Workspace {} · review {fingerprint}", workspace.display());
-        println!(
-            "Tool storage {}",
-            serde_json::to_string(&Registry::open(root.clone())?.stores())?
-        );
-        loop {
-            if let Some(entries) = report["repositories"].as_array() {
-                for entry in entries {
-                    println!("{}  {}", entry["repository_id"], entry["repository"]);
-                    if let Some(error) = entry["error"].as_str() {
-                        println!("  {error}");
+    let mut refreshes = 0;
+    let submitted = loop {
+        let fingerprint = if let Some(fingerprint) = &approved {
+            fingerprint.clone()
+        } else {
+            match show_workspace_review(&workspace, review) {
+                Ok(fingerprint) => {
+                    if preview || !confirm("Provision the reviewed workspace?")? {
+                        return Ok(());
                     }
-                    if let Some(steps) = entry["preview"]["steps"].as_array() {
-                        for step in steps {
-                            let version = step["package"]["version"].as_str().unwrap_or("");
-                            let action = step["owner_action"].as_str().unwrap_or("");
-                            println!(
-                                "  {} {} {version} {action}",
-                                step["tool"], step["disposition"]
-                            );
-                        }
-                    }
+                    fingerprint
                 }
-            }
-            let Some(offset) = report["page"]["next_offset"].as_u64() else {
-                break;
-            };
-            report = review(Some(WorkspacePage {
-                section: WorkspaceSection::Repositories,
-                offset: usize::try_from(offset)?,
-                fingerprint: Some(fingerprint.clone()),
-            }))?;
-        }
-        let mut offset = 0;
-        loop {
-            let skipped = review(Some(WorkspacePage {
-                section: WorkspaceSection::Skipped,
-                offset,
-                fingerprint: Some(fingerprint.clone()),
-            }))?;
-            if let Some(entries) = skipped["skipped"].as_array() {
-                for entry in entries {
-                    println!("Skipped {}  {}", entry["repository"], entry["reason"]);
+                Err(error) if error.is::<WorkspacePreviewChanged>() && refreshes < 2 => {
+                    refreshes += 1;
+                    eprintln!(
+                        "Workspace changed while reviewing its pages. Refreshing the preview."
+                    );
+                    continue;
                 }
+                Err(error) => return Err(error),
             }
-            let Some(next) = skipped["page"]["next_offset"].as_u64() else {
-                break;
-            };
-            offset = usize::try_from(next)?;
+        };
+        let submit = Request::new(Action::WorkspaceSubmit {
+            root: workspace.clone(),
+            repositories: repositories.clone(),
+            preview: fingerprint.clone(),
+            offline,
+        });
+        let reply = crate::call(&root, &submit, true).with_context(|| {
+            format!("Could not confirm submission. Query workspace jobs for fingerprint {fingerprint} before retrying")
+        })?;
+        match checked(reply) {
+            Ok(submitted) => break submitted,
+            Err(error)
+                if error.is::<WorkspacePreviewChanged>() && approved.is_none() && refreshes < 2 =>
+            {
+                refreshes += 1;
+                eprintln!(
+                    "Workspace changed before jobs were queued. Review the refreshed plan and confirm again."
+                );
+            }
+            Err(error) => return Err(error),
         }
-        if preview || !confirm("Provision the reviewed workspace?")? {
-            return Ok(());
-        }
-        fingerprint
     };
-    let submit = Request::new(Action::WorkspaceSubmit {
-        root: workspace.clone(),
-        repositories,
-        preview: fingerprint.clone(),
-        offline,
-    });
-    let submitted = checked(crate::call(&root, &submit, true)?).with_context(|| {
-        format!("Query workspace jobs using the reviewed fingerprint {fingerprint} before retrying")
-    })?;
     println!("{submitted}");
     write_json(&selection_path, &workspace)?;
     let jobs = submitted["jobs"]
         .as_array()
         .context("No submitted job list")?;
-    let mut ready = !jobs.is_empty()
+    let unresolved = submitted["summary"]["unconfigured_repositories"]
+        .as_u64()
+        .unwrap_or_default();
+    if unresolved > 0 {
+        println!(
+            "{unresolved} automatically discovered checkout(s) had no declared or detectable Toolchains requirements and were not provisioned."
+        );
+    }
+    let mut ready = (!jobs.is_empty() || unresolved > 0)
         && submitted["failed_to_queue"] == 0
         && submitted["summary"]["repository_errors"] == 0
         && submitted["summary"]["blocked_discovery"] == 0;
@@ -461,6 +454,110 @@ pub fn run(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn show_workspace_review(
+    workspace: &Path,
+    review: impl Fn(Option<WorkspacePage>) -> Result<Value>,
+) -> Result<String> {
+    let mut report = review(None)?;
+    let fingerprint = report["fingerprint"]
+        .as_str()
+        .context("Missing workspace fingerprint")?
+        .to_owned();
+    println!(
+        "Workspace {} · review {fingerprint}",
+        crate::store::display_path(workspace)
+    );
+    if let Some(stores) = report["stores"].as_array() {
+        for (label, path) in ["Legacy storage", "Development tools", "Testing tools"]
+            .into_iter()
+            .zip(stores)
+        {
+            if let Some(path) = path.as_str() {
+                println!("  {label}  {}", crate::store::display_path(Path::new(path)));
+            }
+        }
+    }
+    let paged_skips = report["summary"]["skipped"].as_u64().unwrap_or_default();
+    let skipped = report.get_mut("skipped").map(Value::take);
+    let next_page = |section, offset| {
+        review(Some(WorkspacePage {
+            section,
+            offset,
+            fingerprint: Some(fingerprint.clone()),
+        }))
+    };
+    loop {
+        if let Some(entries) = report["repositories"].as_array() {
+            for entry in entries {
+                let identity = entry["repository_id"].as_str().unwrap_or_default();
+                let path = entry["repository"].as_str().unwrap_or_default();
+                println!(
+                    "{identity}  {}",
+                    crate::store::display_path(Path::new(path))
+                );
+                if entry["unconfigured"].is_string() {
+                    println!("  Not provisioned · no declared or detectable tool requirements");
+                }
+                if let Some(error) = entry["error"].as_str() {
+                    println!("  Blocked. {error}");
+                }
+                if let Some(steps) = entry["preview"]["steps"].as_array() {
+                    for step in steps {
+                        let name = step["tool"].as_str().unwrap_or_default();
+                        let action = step["disposition"].as_str().unwrap_or_default();
+                        let version = step["package"]["version"]
+                            .as_str()
+                            .or_else(|| {
+                                entry["preview"]["environment"]["tools"]
+                                    .as_array()?
+                                    .iter()
+                                    .find(|tool| tool["tool"] == name)?["version"]
+                                    .as_str()
+                            })
+                            .unwrap_or_default();
+                        let instruction = step["owner_action"].as_str().unwrap_or_default();
+                        println!("  {name}  {action}  {version} {instruction}");
+                    }
+                }
+            }
+        }
+        let Some(offset) = report["page"]["next_offset"].as_u64() else {
+            break;
+        };
+        report = next_page(WorkspaceSection::Repositories, usize::try_from(offset)?)?;
+    }
+    let print_skipped = |entries: &Value| {
+        if let Some(entries) = entries.as_array() {
+            for entry in entries {
+                let path = entry["repository"].as_str().unwrap_or_default();
+                let reason = entry["reason"].as_str().unwrap_or_default();
+                let status = if entry["blocked"] == true {
+                    "Blocked"
+                } else {
+                    "Skipped"
+                };
+                println!(
+                    "{status} {}  {reason}",
+                    crate::store::display_path(Path::new(path))
+                );
+            }
+        }
+    };
+    if let Some(skipped) = skipped {
+        print_skipped(&skipped);
+    } else if paged_skips > 0 {
+        let mut offset = 0;
+        loop {
+            let page = next_page(WorkspaceSection::Skipped, offset)?;
+            print_skipped(&page["skipped"]);
+            let Some(next) = page["page"]["next_offset"].as_u64() else {
+                break;
+            };
+            offset = usize::try_from(next)?;
+        }
+    }
+    Ok(fingerprint)
+}
 fn retained_at(path: &Path, old: &Path) -> bool {
     read_json::<Value>(&Registry::platform_store(path).join("storage.json")).is_ok_and(|marker| {
         marker.is_some_and(|record| {
@@ -469,4 +566,27 @@ fn retained_at(path: &Path, old: &Path) -> bool {
                 && (record["testing_root"] == old || record["previous_testing_root"] == old)
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn complete_workspace_review_needs_only_one_scan() -> Result<()> {
+        let scans = Cell::new(0);
+        let fingerprint = show_workspace_review(Path::new("workspace"), |page| {
+            assert!(page.is_none());
+            scans.set(scans.get() + 1);
+            Ok(json!({
+                "fingerprint": "review",
+                "repositories": [],
+                "skipped": [{ "repository": "foreign", "reason": "Foreign origin", "blocked": false }]
+            }))
+        })?;
+        assert_eq!(fingerprint, "review");
+        assert_eq!(scans.get(), 1);
+        Ok(())
+    }
 }

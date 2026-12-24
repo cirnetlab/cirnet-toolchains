@@ -4,6 +4,7 @@ use std::{
     io::Read,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::Mutex,
     thread,
     time::{Duration, Instant},
 };
@@ -170,6 +171,21 @@ pub(crate) struct WorkspaceDiagnostic {
     pub blocked: bool,
 }
 
+#[derive(Debug)]
+pub(crate) struct NoToolRequirements(PathBuf);
+
+impl std::fmt::Display for NoToolRequirements {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "No supported build requirements found in {}. Declare tools or an empty tools object in cirnet-toolchain.json.",
+            crate::store::display_path(&self.0)
+        )
+    }
+}
+
+impl std::error::Error for NoToolRequirements {}
+
 impl Requirement {
     fn apply_constraint(&mut self, tool: &str, constraint: ManifestConstraint) -> Result<()> {
         for value in [&constraint.minimum, &constraint.exact]
@@ -314,6 +330,13 @@ pub struct Registry {
     testing: PathBuf,
     catalog: Catalog,
     pub(crate) config: Config,
+    workspace_observations: Option<Mutex<WorkspaceObservations>>,
+}
+
+#[derive(Default)]
+struct WorkspaceObservations {
+    digests: BTreeMap<PathBuf, String>,
+    probes: BTreeMap<(String, PathBuf), Result<String, String>>,
 }
 
 type RepositoryRequirements = (
@@ -421,6 +444,14 @@ impl Registry {
     pub fn open(root: Root) -> Result<Self> {
         let config = Self::configuration(&root)?;
         Self::with_config(root, config)
+    }
+
+    pub(crate) fn for_workspace(root: Root) -> Result<Self> {
+        let mut registry = Self::open(root)?;
+        // A single scan should observe each executable once. Submission constructs a fresh
+        // registry, and workers still verify the plan again before installing.
+        registry.workspace_observations = Some(Mutex::new(WorkspaceObservations::default()));
+        Ok(registry)
     }
 
     pub(crate) fn configuration(root: &Root) -> Result<Config> {
@@ -549,6 +580,7 @@ impl Registry {
             testing,
             catalog,
             config,
+            workspace_observations: None,
         })
     }
 
@@ -1110,11 +1142,9 @@ impl Registry {
                 requirement.apply_constraint(&tool, constraint)?;
             }
         }
-        ensure!(
-            !requirements.is_empty() || !additional_tools.is_empty() || has_manifest,
-            "No supported build requirements found in {}. Declare additional tools or an empty tools object in cirnet-toolchain.json.",
-            repository.display()
-        );
+        if requirements.is_empty() && additional_tools.is_empty() && !has_manifest {
+            return Err(NoToolRequirements(repository.to_owned()).into());
+        }
         ensure!(
             additional_tools.len() <= 16,
             "Too many additional tool requirements"
@@ -1501,7 +1531,7 @@ impl Registry {
                                     .canonicalize()
                                     .ok()
                                     .filter(|path| path.starts_with(&folder))
-                                    .and_then(|path| file_digest(&path).ok())
+                                    .and_then(|path| self.observed_digest(&path).ok())
                                     .as_ref()
                                     == Some(expected)
                         })
@@ -1595,7 +1625,7 @@ impl Registry {
                 {
                     return None;
                 }
-                let sha256 = file_digest(&path).ok()?;
+                let sha256 = self.observed_digest(&path).ok()?;
                 if expected.as_ref().is_some_and(|(value, _)| value != &sha256) {
                     return None;
                 }
@@ -2080,6 +2110,36 @@ impl Registry {
     }
 
     pub(crate) fn probe(&self, id: &str, executable: &Path) -> Result<String> {
+        let Some(observations) = &self.workspace_observations else {
+            return self.probe_version(id, executable);
+        };
+        let key = (id.to_owned(), executable.to_owned());
+        let mut observations = observations.lock().unwrap();
+        observations
+            .probes
+            .entry(key)
+            .or_insert_with(|| {
+                self.probe_version(id, executable)
+                    .map_err(|error| format!("{error:#}"))
+            })
+            .clone()
+            .map_err(anyhow::Error::msg)
+    }
+
+    fn observed_digest(&self, path: &Path) -> Result<String> {
+        let Some(observations) = &self.workspace_observations else {
+            return file_digest(path);
+        };
+        let mut observations = observations.lock().unwrap();
+        if let Some(digest) = observations.digests.get(path) {
+            return Ok(digest.clone());
+        }
+        let digest = file_digest(path)?;
+        observations.digests.insert(path.to_owned(), digest.clone());
+        Ok(digest)
+    }
+
+    fn probe_version(&self, id: &str, executable: &Path) -> Result<String> {
         let tool = self.catalog.tools.get(id).context("Unknown tool")?;
         let mut output = tempfile::tempfile()?;
         let mut command = Command::new(executable);

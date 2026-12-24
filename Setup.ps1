@@ -430,6 +430,7 @@ try {
                 $ready = ($jobs.Count -gt 0 -and
                     $submission.failed_to_queue -eq 0 -and
                     $submission.summary.repository_errors -eq 0 -and
+                    !$submission.summary.unconfigured_repositories -and
                     $submission.summary.blocked_discovery -eq 0 -and
                     @($jobs | Where-Object { $_.phase -ne 'succeeded' }).Count -eq 0)
                 $submission | Add-Member -NotePropertyName ready -NotePropertyValue $ready -Force

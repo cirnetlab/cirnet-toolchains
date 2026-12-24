@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Review automatic workspace setup in the service that checks the submitted fingerprint, refresh stale interactive previews, and skip unconfigured auto-discovered checkouts with an explicit diagnostic.
+- Reuse tool observations within one workspace review and reuse skipped entries already present in the preview response.
+
 - Initialize MSVC from ordinary PowerShell sessions when the Visual Studio installation path contains spaces.
 
 - Recover retained storage before workspace resolution, defer client activation until the replacement service is ready, and keep Linux installation leases through provider cleanup.

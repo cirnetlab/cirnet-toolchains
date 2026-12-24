@@ -51,7 +51,7 @@ pub(crate) async fn reply_to(mut pipe: impl AsyncRead + AsyncWrite + Unpin, mana
             Ok(request) if request.version == VERSION => {
                 match tokio::task::spawn_blocking(move || manager.dispatch(request.action)).await {
                     Ok(Ok(result)) => Reply::success(result),
-                    Ok(Err(error)) => Reply::failure("operation_failed", format!("{error:#}")),
+                    Ok(Err(error)) => crate::jobs::preview_failure("operation_failed", error),
                     Err(_) => {
                         Reply::failure("internal_error", "Service operation failed unexpectedly")
                     }

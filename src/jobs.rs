@@ -15,11 +15,31 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{
-    protocol::{Action, MAX_FRAME, Operation, Profile, WorkspacePage, WorkspaceSection},
+    protocol::{Action, MAX_FRAME, Operation, Profile, Reply, WorkspacePage, WorkspaceSection},
     provision::{self, Plan},
-    registry::{Environment, Registry},
+    registry::{Environment, NoToolRequirements, Registry},
     store::{Root, read_json, write_json},
 };
+
+#[derive(Debug)]
+pub(crate) struct WorkspacePreviewChanged;
+
+impl std::fmt::Display for WorkspacePreviewChanged {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Workspace preview changed. Review a fresh preview.")
+    }
+}
+
+impl std::error::Error for WorkspacePreviewChanged {}
+
+pub(crate) fn preview_failure(code: &'static str, error: anyhow::Error) -> Reply {
+    let code = if error.is::<WorkspacePreviewChanged>() {
+        "workspace_preview_changed"
+    } else {
+        code
+    };
+    Reply::failure(code, format!("{error:#}"))
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -261,7 +281,14 @@ impl Manager {
                 offline,
                 page,
             } => workspace_page(
-                workspace_report(&self.registry()?, &root, &repositories, preview, offline)?.0,
+                workspace_report(
+                    &Registry::for_workspace(self.root.clone())?,
+                    &root,
+                    &repositories,
+                    preview,
+                    offline,
+                )?
+                .0,
                 page,
             ),
             Action::WorkspaceSubmit {
@@ -582,12 +609,11 @@ impl Manager {
         expected: &str,
         offline: bool,
     ) -> Result<Value> {
-        let registry = self.registry()?;
+        let registry = Registry::for_workspace(self.root.clone())?;
         let (report, mut plans) = workspace_report(&registry, root, repositories, true, offline)?;
-        ensure!(
-            report["fingerprint"] == expected,
-            "Workspace preview changed. Review a fresh preview."
-        );
+        if report["fingerprint"] != expected {
+            return Err(WorkspacePreviewChanged.into());
+        }
         let mut state = self.state.lock().unwrap();
         ensure!(!state.stop, "Service is stopping");
         ensure!(
@@ -854,7 +880,7 @@ impl Manager {
 }
 
 pub fn preview_request(request: crate::protocol::Request) -> crate::protocol::Reply {
-    use crate::protocol::{Reply, VERSION};
+    use crate::protocol::VERSION;
     if request.version != VERSION {
         return Reply::failure(
             "unsupported_version",
@@ -866,7 +892,7 @@ pub fn preview_request(request: crate::protocol::Request) -> crate::protocol::Re
             !crate::pipe::current_token_is_elevated()?,
             "Run Toolchains previews with a standard user token"
         );
-        let registry = Registry::open(Root::existing()?)?;
+        let state_root = Root::existing()?;
         match request.action {
             Action::Workspace {
                 root,
@@ -875,7 +901,14 @@ pub fn preview_request(request: crate::protocol::Request) -> crate::protocol::Re
                 offline,
                 page,
             } => workspace_page(
-                workspace_report(&registry, &root, &repositories, preview, offline)?.0,
+                workspace_report(
+                    &Registry::for_workspace(state_root)?,
+                    &root,
+                    &repositories,
+                    preview,
+                    offline,
+                )?
+                .0,
                 page,
             ),
             Action::Preview {
@@ -883,7 +916,10 @@ pub fn preview_request(request: crate::protocol::Request) -> crate::protocol::Re
                 operation,
                 offline,
             } => Ok(serde_json::to_value(provision::preview(
-                &registry, &profile, operation, offline,
+                &Registry::open(state_root)?,
+                &profile,
+                operation,
+                offline,
             )?)?),
             _ => anyhow::bail!(
                 "Only workspace discovery and provisioning previews are supported locally"
@@ -892,7 +928,7 @@ pub fn preview_request(request: crate::protocol::Request) -> crate::protocol::Re
     })();
     match result {
         Ok(value) => Reply::success(value),
-        Err(error) => Reply::failure("preview_failed", format!("{error:#}")),
+        Err(error) => preview_failure("preview_failed", error),
     }
 }
 
@@ -964,6 +1000,9 @@ fn workspace_report(
                         entry["preview"] = json!(plan);
                         plans.push((profile, plan));
                     }
+                    Err(error) if repositories.is_empty() && error.is::<NoToolRequirements>() => {
+                        entry["unconfigured"] = format!("{error:#}").into();
+                    }
                     Err(error) => entry["error"] = format!("{error:#}").into(),
                 }
             }
@@ -991,7 +1030,7 @@ fn workspace_report(
         && entries.iter().all(|entry| entry["ready"] == true)
         && !discovery_blocked;
     Ok((
-        json!({"repositories": entries, "fingerprint": fingerprint, "skipped": skipped,
+        json!({"repositories": entries, "fingerprint": fingerprint, "skipped": skipped, "stores": registry.stores(),
         "tool_groups": groups.into_values().collect::<Vec<_>>(), "ready": ready}),
         plans,
     ))
@@ -1013,6 +1052,7 @@ fn workspace_counts(report: &Value) -> Value {
     json!({
         "repositories": repositories.len(),
         "repository_errors": repositories.iter().filter(|entry| entry.get("error").is_some()).count(),
+        "unconfigured_repositories": repositories.iter().filter(|entry| entry.get("unconfigured").is_some()).count(),
         "skipped": skipped.len(),
         "blocked_discovery": skipped.iter().filter(|entry| entry["blocked"] == true).count(),
         "tool_groups": groups,
@@ -1035,11 +1075,11 @@ fn workspace_page(mut report: Value, page: Option<WorkspacePage>) -> Result<Valu
         page.offset == 0 || page.fingerprint.is_some(),
         "Supply the workspace fingerprint when requesting a continuation page"
     );
-    if let Some(fingerprint) = page.fingerprint {
-        ensure!(
-            report["fingerprint"] == fingerprint,
-            "Workspace preview changed. Review a fresh preview."
-        );
+    if page
+        .fingerprint
+        .is_some_and(|fingerprint| report["fingerprint"] != fingerprint)
+    {
+        return Err(WorkspacePreviewChanged.into());
     }
     let field = page.section.field();
     let Value::Array(records) = report[field].take() else {
@@ -1068,6 +1108,7 @@ fn workspace_page(mut report: Value, page: Option<WorkspacePage>) -> Result<Valu
     let mut result = json!({
         "fingerprint": report["fingerprint"],
         "ready": report["ready"],
+        "stores": report["stores"],
         "summary": summary,
         "page": {"section": field, "offset": page.offset, "total": total, "next_offset": (end < total).then_some(end)},
     });
