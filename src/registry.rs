@@ -2522,10 +2522,7 @@ impl Registry {
             .env("GOTOOLCHAIN", "local")
             .args(&tool.probe);
         let limit = Duration::from_secs(if id == "pwsh" { 8 } else { 3 });
-        #[cfg(all(windows, not(test)))]
-        let (status, output) = crate::provision::capture_windows(&mut command, limit, 8192, true)?;
-        #[cfg(any(not(windows), test))]
-        let (status, output) = crate::store::capture_direct(&mut command, limit, 8192, true)?;
+        let (status, output) = crate::store::capture_timed(&mut command, limit, 8192, true)?;
         ensure!(status.success(), "Version probe failed");
         let text = std::str::from_utf8(&output)?;
         text.split_whitespace()

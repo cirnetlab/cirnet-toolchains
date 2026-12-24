@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- Run Linux metadata and version probes through the provider supervisor. Clean up descendants on cancellation, timeout or service interruption, and reject excess provider output even after a successful command exit.
+
 - Match Cargo source receipts to the current configured source and lockfile. Request a fresh per-repository review when Rust must be provisioned first.
 - Repair incomplete LLVM distributions during Update without downgrading the selected compiler.
 

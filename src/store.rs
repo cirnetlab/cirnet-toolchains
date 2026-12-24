@@ -180,21 +180,34 @@ pub(crate) fn capture_status(
     command: &mut Command,
     limit: usize,
 ) -> Result<(std::process::ExitStatus, Vec<u8>)> {
-    #[cfg(all(windows, not(test)))]
-    {
-        crate::provision::capture_windows(command, Duration::from_secs(5), limit, false)
-    }
-    #[cfg(any(not(windows), test))]
-    capture_direct(command, Duration::from_secs(5), limit, false)
+    capture_timed(command, Duration::from_secs(5), limit, false)
 }
 
-#[cfg(all(windows, not(test)))]
+pub(crate) fn capture_timed(
+    command: &mut Command,
+    timeout: Duration,
+    limit: usize,
+    merge_stderr: bool,
+) -> Result<(std::process::ExitStatus, Vec<u8>)> {
+    #[cfg(all(windows, not(test)))]
+    {
+        crate::provision::capture_windows(command, timeout, limit, merge_stderr)
+    }
+    #[cfg(all(target_os = "linux", not(test)))]
+    {
+        crate::linux_worker::capture(command, timeout, limit, merge_stderr)
+    }
+    #[cfg(any(not(any(windows, target_os = "linux")), test))]
+    capture_direct(command, timeout, limit, merge_stderr)
+}
+
+#[cfg(all(any(windows, target_os = "linux"), not(test)))]
 thread_local! {
     static PROBE_STOP: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> =
         const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(all(windows, not(test)))]
+#[cfg(all(any(windows, target_os = "linux"), not(test)))]
 pub(crate) fn with_probe_stop<T>(run: impl FnOnce(&std::sync::atomic::AtomicBool) -> T) -> T {
     let stop = PROBE_STOP.with(|slot| slot.borrow().clone());
     run(stop
@@ -202,24 +215,24 @@ pub(crate) fn with_probe_stop<T>(run: impl FnOnce(&std::sync::atomic::AtomicBool
         .unwrap_or(&std::sync::atomic::AtomicBool::new(false)))
 }
 
-#[cfg(all(windows, not(test)))]
+#[cfg(all(any(windows, target_os = "linux"), not(test)))]
 pub(crate) struct ProbeCancellation(Option<std::sync::Arc<std::sync::atomic::AtomicBool>>);
 
-#[cfg(all(windows, not(test)))]
+#[cfg(all(any(windows, target_os = "linux"), not(test)))]
 impl ProbeCancellation {
     pub(crate) fn bind(stop: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
         Self(PROBE_STOP.with(|slot| slot.replace(Some(stop))))
     }
 }
 
-#[cfg(all(windows, not(test)))]
+#[cfg(all(any(windows, target_os = "linux"), not(test)))]
 impl Drop for ProbeCancellation {
     fn drop(&mut self) {
         PROBE_STOP.with(|slot| slot.replace(self.0.take()));
     }
 }
 
-#[cfg(any(not(windows), test))]
+#[cfg(any(not(any(windows, target_os = "linux")), test))]
 pub(crate) fn capture_direct(
     command: &mut Command,
     timeout: Duration,

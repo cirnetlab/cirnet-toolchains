@@ -1,11 +1,15 @@
 use std::{
     cell::RefCell,
+    ffi::{OsStr, OsString},
     fs::{self, File},
     io::{self, BufRead, Read, Seek, Write},
     os::fd::{AsRawFd, RawFd},
-    os::unix::process::CommandExt,
-    path::PathBuf,
-    process::{Child, Command, Stdio},
+    os::unix::{
+        ffi::{OsStrExt, OsStringExt},
+        process::{CommandExt, ExitStatusExt},
+    },
+    path::Path,
+    process::{Child, Command, ExitStatus, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -14,11 +18,13 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 const INPUT_LIMIT: usize = 128 * 1024;
-const OUTPUT_LIMIT: u64 = 1024 * 1024;
+const OUTPUT_LIMIT: usize = 1024 * 1024;
+const CAPTURE_LIMIT: usize = 4 * 1024 * 1024;
+const IO_POLL: Duration = Duration::from_millis(10);
 const POLL: Duration = Duration::from_millis(40);
 
 thread_local! {
@@ -65,51 +71,126 @@ impl Drop for InstallLocks<'_> {
     }
 }
 
+// Preserve non-UTF-8 arguments and paths without changing the worker's text format.
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum NativeString {
+    Text(String),
+    Bytes(Vec<u8>),
+}
+
+impl From<&OsStr> for NativeString {
+    fn from(value: &OsStr) -> Self {
+        match value.to_str() {
+            Some(value) => Self::Text(value.to_owned()),
+            None => Self::Bytes(value.as_bytes().to_vec()),
+        }
+    }
+}
+
+impl From<NativeString> for OsString {
+    fn from(value: NativeString) -> Self {
+        match value {
+            NativeString::Text(value) => value.into(),
+            NativeString::Bytes(value) => Self::from_vec(value),
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Invocation {
-    program: PathBuf,
-    directory: PathBuf,
-    arguments: Vec<String>,
-    environment: Vec<(String, Option<String>)>,
+    program: NativeString,
+    directory: NativeString,
+    arguments: Vec<NativeString>,
+    environment: Vec<(NativeString, Option<NativeString>)>,
+    #[serde(default)]
+    capture: Option<Capture>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Capture {
+    output_limit: usize,
+    merge_stderr: bool,
 }
 
 pub(crate) fn run(
     command: &Command,
     stop: &AtomicBool,
-    limit: Duration,
+    timeout: Duration,
     log: &mut File,
 ) -> Result<()> {
+    ensure!(
+        command.get_current_dir().is_some(),
+        "Provider work directory is required"
+    );
+    let status = execute(command, stop, timeout, OUTPUT_LIMIT, true, log)?;
+    ensure!(status.success(), "Provider failed with {status}");
+    Ok(())
+}
+
+#[cfg(not(test))]
+pub(crate) fn capture(
+    command: &Command,
+    timeout: Duration,
+    output_limit: usize,
+    merge_stderr: bool,
+) -> Result<(ExitStatus, Vec<u8>)> {
+    let mut bytes = Vec::new();
+    let status = crate::store::with_probe_stop(|stop| {
+        execute(
+            command,
+            stop,
+            timeout,
+            output_limit,
+            merge_stderr,
+            &mut bytes,
+        )
+    })?;
+    Ok((status, bytes))
+}
+
+fn execute(
+    command: &Command,
+    stop: &AtomicBool,
+    timeout: Duration,
+    output_limit: usize,
+    merge_stderr: bool,
+    log: &mut impl Write,
+) -> Result<ExitStatus> {
     crate::provision::checkpoint(stop)?;
-    let text = |value: &std::ffi::OsStr| {
-        value
-            .to_str()
-            .map(str::to_owned)
-            .context("Provider inputs must be UTF-8")
+    let deadline = Instant::now() + timeout;
+    let directory = match command.get_current_dir() {
+        Some(directory) => directory.to_owned(),
+        None => std::env::current_dir()?,
     };
     let invocation = Invocation {
         program: command.get_program().into(),
-        directory: command
-            .get_current_dir()
-            .context("Provider work directory is required")?
-            .into(),
-        arguments: command.get_args().map(text).collect::<Result<_>>()?,
+        directory: directory.as_os_str().into(),
+        arguments: command.get_args().map(NativeString::from).collect(),
         environment: command
             .get_envs()
-            .map(|(key, value)| Ok((text(key)?, value.map(text).transpose()?)))
-            .collect::<Result<_>>()?,
+            .map(|(key, value)| (key.into(), value.map(NativeString::from)))
+            .collect(),
+        capture: Some(Capture {
+            output_limit,
+            merge_stderr,
+        }),
     };
-    let input = serde_json::to_vec(&invocation)?;
+    let mut input = serde_json::to_vec(&invocation)?;
+    input.push(b'\n');
     ensure!(
         input.len() < INPUT_LIMIT,
         "Provider invocation exceeds the size limit"
     );
+
     let mut output = tempfile::tempfile()?;
+    let mut diagnostics = tempfile::tempfile()?;
     let mut worker = Command::new(std::env::current_exe()?);
     worker
         .args(["__provider-worker", &std::process::id().to_string()])
         .stdin(Stdio::piped())
         .stdout(output.try_clone()?)
-        .stderr(output.try_clone()?)
+        .stderr(diagnostics.try_clone()?)
         .process_group(0);
     let locks = INSTALL_LOCKS.with(|locks| locks.borrow().clone());
     worker.args(locks.iter().map(RawFd::to_string));
@@ -126,33 +207,67 @@ pub(crate) fn run(
         });
     }
     let mut child = worker.spawn()?;
-    let mut control = child
-        .stdin
-        .take()
-        .context("Missing provider control pipe")?;
-    let result = (|| {
-        control.write_all(&input)?;
-        control.write_all(b"\n")?;
-        let deadline = Instant::now() + limit;
+    let outcome = (|| {
+        let mut control = child
+            .stdin
+            .take()
+            .context("Missing provider control pipe")?;
+        set_nonblocking(control.as_raw_fd())?;
+        let mut pending = input.as_slice();
         loop {
             crate::provision::checkpoint(stop)?;
-            ensure!(Instant::now() < deadline, "Provider timed out");
-            ensure!(
-                output.metadata()?.len() <= OUTPUT_LIMIT,
-                "Provider exceeded the output limit"
-            );
+            ensure!(Instant::now() < deadline, "Provider or probe timed out");
             if let Some(status) = child.try_wait()? {
-                ensure!(status.success(), "Provider worker failed with {status}");
-                return Ok(());
+                return Ok(status);
             }
-            thread::sleep(POLL);
+            if !pending.is_empty() {
+                match control.write(pending) {
+                    Ok(written) => pending = &pending[written..],
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::BrokenPipe
+                        ) => {}
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            thread::sleep(IO_POLL);
         }
     })();
-    drop(control);
+    // The control pipe closes on every path. Wait for the worker to reap descendants
+    // and release its installation locks before the caller can finalize the job.
     child.wait()?;
     output.rewind()?;
-    io::copy(&mut output.take(OUTPUT_LIMIT), log)?;
-    result
+    let copied = io::copy(&mut (&mut output).take(output_limit as u64), log)?;
+    ensure!(
+        output.metadata()?.len() == copied,
+        "Provider or probe exceeded the output limit"
+    );
+    let status = outcome?;
+    let mut report = String::new();
+    diagnostics.rewind()?;
+    diagnostics.take(4096).read_to_string(&mut report)?;
+    ensure!(
+        status.success(),
+        "Provider worker failed with {status}: {}",
+        report.trim()
+    );
+    Ok(ExitStatus::from_raw(
+        report
+            .trim()
+            .parse()
+            .context("Missing provider or probe exit status")?,
+    ))
+}
+
+fn set_nonblocking(fd: RawFd) -> io::Result<()> {
+    // SAFETY: Callers pass a live pipe descriptor owned by the current process.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags == -1 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 #[doc(hidden)]
@@ -188,19 +303,42 @@ pub fn supervise(parent: &str, locks: &[String]) -> Result<()> {
         "Missing bounded provider invocation"
     );
     let invocation: Invocation = serde_json::from_slice(&input)?;
+    let program = OsString::from(invocation.program);
+    let directory = OsString::from(invocation.directory);
     ensure!(
-        invocation.program.is_absolute() && invocation.directory.is_absolute(),
+        Path::new(&program).is_absolute() && Path::new(&directory).is_absolute(),
         "Provider paths must be absolute"
     );
-    let mut command = Command::new(invocation.program);
+    let output_limit = invocation
+        .capture
+        .as_ref()
+        .map_or(OUTPUT_LIMIT, |capture| capture.output_limit);
+    ensure!(
+        output_limit <= CAPTURE_LIMIT,
+        "Unsupported provider output limit"
+    );
+    let merge_stderr = invocation
+        .capture
+        .as_ref()
+        .is_none_or(|capture| capture.merge_stderr);
+    let (mut reader, writer) = io::pipe()?;
+    set_nonblocking(reader.as_raw_fd())?;
+    let mut command = Command::new(program);
     command
-        .current_dir(invocation.directory)
-        .args(invocation.arguments)
+        .current_dir(directory)
+        .args(invocation.arguments.into_iter().map(OsString::from))
         .stdin(Stdio::null())
+        .stderr(if merge_stderr {
+            Stdio::from(writer.try_clone()?)
+        } else {
+            Stdio::null()
+        })
+        .stdout(writer)
         .process_group(0);
     for (name, value) in invocation.environment {
+        let name = OsString::from(name);
         if let Some(value) = value {
-            command.env(name, value);
+            command.env(name, OsString::from(value));
         } else {
             command.env_remove(name);
         }
@@ -211,34 +349,81 @@ pub fn supervise(parent: &str, locks: &[String]) -> Result<()> {
         let _ = io::stdin().read(&mut [0]);
         watcher.store(true, Ordering::Release);
     });
-    let children = format!("/proc/self/task/{}/children", std::process::id());
-    // Resolve the cleanup mechanism before any provider can start.
-    fs::read_to_string(&children).context("Read Linux provider descendants")?;
+    // Open the descendant list before spawning. Keep it available during cleanup.
+    let mut children = File::open(format!("/proc/self/task/{}/children", std::process::id()))
+        .context("Open Linux provider descendants")?;
     let mut child = command.spawn()?;
-    let outcome = watch_child(&mut child, &disconnected);
-    reap_descendants(&children);
-    outcome
+    drop(command);
+    let mut output = io::stdout().lock();
+    let mut remaining = output_limit;
+    let outcome = watch_child(
+        &mut child,
+        &disconnected,
+        &mut reader,
+        &mut output,
+        &mut remaining,
+    );
+    if !matches!(outcome, Ok(Some(_))) {
+        // SAFETY: The leader has not been reaped, so this group still belongs to the worker.
+        unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
+    }
+    reap_descendants(&mut children)?;
+    if let Some(status) = outcome? {
+        // The process can exit between the last pipe read and its status check.
+        drain_output(&mut reader, &mut output, &mut remaining)?;
+        output.flush()?;
+        if invocation.capture.is_some() {
+            writeln!(io::stderr().lock(), "{}", status.into_raw())?;
+        } else {
+            ensure!(status.success(), "Provider failed with {status}");
+        }
+    }
+    Ok(())
 }
 
-fn watch_child(child: &mut Child, disconnected: &AtomicBool) -> Result<()> {
+fn watch_child(
+    child: &mut Child,
+    disconnected: &AtomicBool,
+    reader: &mut impl Read,
+    output: &mut impl Write,
+    remaining: &mut usize,
+) -> Result<Option<ExitStatus>> {
     loop {
         if disconnected.load(Ordering::Acquire) {
-            // SAFETY: This group is owned by the worker and its leader has not been reaped.
-            unsafe {
-                libc::kill(-(child.id() as i32), libc::SIGKILL);
-            }
-            child.wait()?;
-            return Ok(());
+            return Ok(None);
         }
+        drain_output(reader, output, remaining)?;
         if let Some(status) = child.try_wait()? {
-            ensure!(status.success(), "Provider failed with {status}");
-            return Ok(());
+            return Ok(Some(status));
         }
-        thread::sleep(POLL);
+        thread::sleep(IO_POLL);
     }
 }
 
-fn reap_descendants(children: &str) {
+fn drain_output(
+    reader: &mut impl Read,
+    output: &mut impl Write,
+    remaining: &mut usize,
+) -> Result<()> {
+    let mut buffer = [0; 8192];
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(read) => {
+                let keep = read.min(*remaining);
+                output.write_all(&buffer[..keep])?;
+                *remaining -= keep;
+                ensure!(read == keep, "Provider or probe exceeded the output limit");
+            }
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+fn reap_descendants(children: &mut File) -> Result<()> {
+    let mut contents = String::new();
     loop {
         let mut status = 0;
         // SAFETY: Only the supervisor's children can be reaped here.
@@ -246,19 +431,23 @@ fn reap_descendants(children: &str) {
         if result > 0 {
             continue;
         }
-        if result == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) {
-            break;
-        }
-        if let Ok(contents) = fs::read_to_string(children) {
-            for pid in contents
-                .split_whitespace()
-                .filter_map(|word| word.parse::<i32>().ok())
-            {
-                // SAFETY: A listed descendant remains our child until this thread reaps it.
-                unsafe {
-                    libc::kill(pid, libc::SIGKILL);
-                }
+        if result == -1 {
+            let error = io::Error::last_os_error();
+            match error.raw_os_error() {
+                Some(libc::ECHILD) => return Ok(()),
+                Some(libc::EINTR) => continue,
+                _ => bail!("Could not reap Linux provider descendants: {error}"),
             }
+        }
+        contents.clear();
+        children.rewind()?;
+        children.read_to_string(&mut contents)?;
+        for pid in contents
+            .split_whitespace()
+            .filter_map(|word| word.parse::<i32>().ok())
+        {
+            // SAFETY: A listed descendant remains our child until this thread reaps it.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
         }
         thread::sleep(POLL);
     }
