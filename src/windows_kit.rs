@@ -6,9 +6,41 @@ use std::{
 };
 
 use crate::{
-    registry::{Identity, Requirement, version_tuple},
+    registry::{Identity, Requirement, version_order, version_tuple},
     store::{capture, file_digest},
 };
+
+fn visual_studio(program_files: &Path, component: Option<&str>) -> Vec<PathBuf> {
+    let vswhere = program_files.join("Microsoft Visual Studio/Installer/vswhere.exe");
+    let mut probe = Command::new(vswhere);
+    probe.args(["-products", "*", "-version", "[17.0,18.0)"]);
+    if let Some(component) = component {
+        probe.args(["-latest", "-requires", component]);
+    }
+    probe.args(["-property", "installationPath", "-utf8"]);
+    let Ok(data) = capture(&mut probe, 16 * 1024) else {
+        return Vec::new();
+    };
+    String::from_utf8_lossy(&data)
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .map(|line| PathBuf::from(line.trim()))
+        .filter_map(|path| crate::store::Root::local_path(&path).ok())
+        .collect()
+}
+
+pub(crate) fn llvm_bins() -> Vec<PathBuf> {
+    let Some(program_files) = env::var_os("ProgramFiles(x86)").map(PathBuf::from) else {
+        return Vec::new();
+    };
+    visual_studio(&program_files, None)
+        .into_iter()
+        .filter_map(|vs| {
+            let bin = vs.join("VC/Tools/Llvm/x64/bin");
+            (bin.canonicalize().ok().as_ref() == Some(&bin) && bin.is_dir()).then_some(bin)
+        })
+        .collect()
+}
 
 #[derive(Default)]
 pub(crate) struct Kit {
@@ -38,31 +70,14 @@ impl Kit {
     }
 
     fn msvc(&mut self, program_files: &Path, requirement: &Requirement) {
-        let vswhere = program_files.join("Microsoft Visual Studio/Installer/vswhere.exe");
-        let Ok(data) = capture(
-            Command::new(&vswhere).args([
-                "-latest",
-                "-products",
-                "*",
-                "-version",
-                "[17.0,18.0)",
-                "-requires",
-                "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
-                "-property",
-                "installationPath",
-                "-utf8",
-            ]),
-            16 * 1024,
-        ) else {
+        let Some(vs) = visual_studio(
+            program_files,
+            Some("Microsoft.VisualStudio.Component.VC.Tools.x86.x64"),
+        )
+        .into_iter()
+        .next() else {
             return;
         };
-        let Ok(path) = std::str::from_utf8(&data) else {
-            return;
-        };
-        let vs = PathBuf::from(path.trim().trim_start_matches('\u{feff}'));
-        if !vs.is_absolute() {
-            return;
-        }
         let vc = vs.join("VC");
         let preferred =
             fs::read_to_string(vc.join("Auxiliary/Build/Microsoft.VCToolsVersion.default.txt"))
@@ -268,7 +283,7 @@ fn version_dirs(path: &Path) -> Vec<(String, PathBuf)> {
         .collect();
     found.sort_by_key(|(version, _)| {
         (
-            version_tuple(version),
+            version_order(version),
             version
                 .split('.')
                 .nth(3)

@@ -862,7 +862,13 @@ impl Manager {
         }
     }
 
-    fn run(&self, job: &Job, stop: &AtomicBool) -> Result<(Environment, BTreeMap<String, String>)> {
+    fn run(
+        &self,
+        job: &Job,
+        stop: &Arc<AtomicBool>,
+    ) -> Result<(Environment, BTreeMap<String, String>)> {
+        #[cfg(all(windows, not(test)))]
+        let _probe_cancellation = crate::store::ProbeCancellation::bind(Arc::clone(stop));
         let registry = self.registry()?;
         if job.workspace_review.is_some() {
             ensure!(

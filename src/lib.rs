@@ -21,7 +21,7 @@ mod provision;
 pub use pipe::{call, serve};
 #[cfg(windows)]
 #[doc(hidden)]
-pub use provision::provider_worker;
+pub use provision::{probe_worker, provider_worker};
 
 pub use registry::{Environment, Registry};
 pub use store::Root;

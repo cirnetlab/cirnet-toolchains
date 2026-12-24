@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Check final tool identities against the reviewed plan and bind Cargo source receipts to staged source, lockfile, build environment and executable digests.
+- Order tool versions by numeric build revision, supervise Windows discovery probes, and discover compatible Visual Studio x64 LLVM distributions.
+
 - Use MSVC-compatible build paths for reviewed Cargo source providers on Windows.
 - Distinguish provider cancellation, timeouts and output limits. Cover Windows process-tree cleanup with bounded fixtures.
 

@@ -1,10 +1,9 @@
 use std::{
     env, fs,
-    io::{Read, Seek, Write},
+    io::{Read, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
-    thread,
-    time::{Duration, Instant},
+    process::Command,
+    time::Duration,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -181,18 +180,69 @@ pub(crate) fn capture_status(
     command: &mut Command,
     limit: usize,
 ) -> Result<(std::process::ExitStatus, Vec<u8>)> {
+    #[cfg(all(windows, not(test)))]
+    {
+        crate::provision::capture_windows(command, Duration::from_secs(5), limit, false)
+    }
+    #[cfg(any(not(windows), test))]
+    capture_direct(command, Duration::from_secs(5), limit, false)
+}
+
+#[cfg(all(windows, not(test)))]
+thread_local! {
+    static PROBE_STOP: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(all(windows, not(test)))]
+pub(crate) fn with_probe_stop<T>(run: impl FnOnce(&std::sync::atomic::AtomicBool) -> T) -> T {
+    let stop = PROBE_STOP.with(|slot| slot.borrow().clone());
+    run(stop
+        .as_deref()
+        .unwrap_or(&std::sync::atomic::AtomicBool::new(false)))
+}
+
+#[cfg(all(windows, not(test)))]
+pub(crate) struct ProbeCancellation(Option<std::sync::Arc<std::sync::atomic::AtomicBool>>);
+
+#[cfg(all(windows, not(test)))]
+impl ProbeCancellation {
+    pub(crate) fn bind(stop: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+        Self(PROBE_STOP.with(|slot| slot.replace(Some(stop))))
+    }
+}
+
+#[cfg(all(windows, not(test)))]
+impl Drop for ProbeCancellation {
+    fn drop(&mut self) {
+        PROBE_STOP.with(|slot| slot.replace(self.0.take()));
+    }
+}
+
+#[cfg(any(not(windows), test))]
+pub(crate) fn capture_direct(
+    command: &mut Command,
+    timeout: Duration,
+    limit: usize,
+    merge_stderr: bool,
+) -> Result<(std::process::ExitStatus, Vec<u8>)> {
+    use std::{io::Seek, process::Stdio, thread, time::Instant};
     let mut output = tempfile::tempfile()?;
     command
         .stdin(Stdio::null())
         .stdout(output.try_clone()?)
-        .stderr(Stdio::null());
+        .stderr(if merge_stderr {
+            Stdio::from(output.try_clone()?)
+        } else {
+            Stdio::null()
+        });
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000);
     }
     let mut child = command.spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + timeout;
     let status = loop {
         if let Some(status) = child.try_wait()? {
             break status;

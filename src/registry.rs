@@ -1,12 +1,10 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
-    io::Read,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     sync::Mutex,
-    thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -337,7 +335,7 @@ impl Requirement {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Identity {
     pub tool: String,
     pub executable: PathBuf,
@@ -419,6 +417,8 @@ pub(crate) struct Receipt {
     pub executable_sha256: String,
     pub provider: String,
     pub package_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_review: Option<crate::provision::CargoSourceReview>,
     #[serde(default)]
     pub entrypoints: BTreeMap<PathBuf, String>,
 }
@@ -426,7 +426,16 @@ pub(crate) struct Receipt {
 impl Receipt {
     fn valid_provenance(&self, packages: &[crate::provision::Package]) -> bool {
         if self.provider == "cargo_source" {
-            return self.package_sha256.is_none();
+            return self.source_review.as_ref().is_some_and(|review| {
+                [
+                    &review.snapshot_sha256,
+                    &review.lock_sha256,
+                    &review.environment_sha256,
+                ]
+                .into_iter()
+                .all(|value| crate::provision::valid_digest(value))
+                    && review.digest().ok().as_ref() == self.package_sha256.as_ref()
+            });
         }
         let Some(hash) = self
             .package_sha256
@@ -1101,7 +1110,7 @@ impl Registry {
                 let minimum = [minimum, suggested]
                     .into_iter()
                     .flatten()
-                    .max_by_key(|value| version_tuple(value));
+                    .max_by_key(|value| version_order(value));
                 requirements
                     .entry("go".into())
                     .or_default()
@@ -1248,8 +1257,8 @@ impl Registry {
                         )?;
                 }
                 let cmake = requirements.entry("cmake".into()).or_default();
-                if minimum.as_deref().and_then(version_tuple)
-                    > cmake.minimum.as_deref().and_then(version_tuple)
+                if minimum.as_deref().and_then(version_order)
+                    > cmake.minimum.as_deref().and_then(version_order)
                 {
                     cmake.minimum = minimum;
                 }
@@ -1889,6 +1898,14 @@ impl Registry {
                         .map(|name| (root.join(name), "qt_kit".into(), None)),
                 );
             }
+            #[cfg(windows)]
+            if id == "clang" {
+                paths.extend(
+                    crate::windows_kit::llvm_bins()
+                        .into_iter()
+                        .map(|bin| (bin.join(&executable), "visual_studio_llvm".into(), None)),
+                );
+            }
             if let Some(path) = env::var_os("PATH") {
                 paths.extend(
                     env::split_paths(&path)
@@ -1901,6 +1918,12 @@ impl Registry {
         paths
             .into_iter()
             .filter_map(|(path, source, expected)| {
+                #[cfg(windows)]
+                if source == "visual_studio_llvm"
+                    && path.canonicalize().ok().as_ref() != Some(&path)
+                {
+                    return None;
+                }
                 let path = path.canonicalize().ok()?;
                 if !path.is_file()
                     || (expected.is_none()
@@ -1934,7 +1957,7 @@ impl Registry {
             })
             .filter(select)
             .reduce(|best, next| {
-                if version_tuple(&next.version) > version_tuple(&best.version) {
+                if version_order(&next.version) > version_order(&best.version) {
                     next
                 } else {
                     best
@@ -2424,6 +2447,9 @@ impl Registry {
             .join(exe_name(id))
             .canonicalize()
             .ok()?;
+        if executable.parent()? != clang.executable.parent()? {
+            return None;
+        }
         let sha256 = self.observed_digest(&executable).ok()?;
         if clang.package_sha256.is_some() {
             let generation = clang.executable.ancestors().find_map(|root| {
@@ -2436,7 +2462,7 @@ impl Registry {
             }
         }
         let version = self.probe(id, &executable).ok()?;
-        if version_tuple(&clang.version) != version_tuple(&version)
+        if version_order(&clang.version) != version_order(&version)
             || !requirement.accepts(&version)
         {
             return None;
@@ -2485,40 +2511,20 @@ impl Registry {
 
     fn probe_version(&self, id: &str, executable: &Path) -> Result<String> {
         let tool = self.catalog.tools.get(id).context("Unknown tool")?;
-        let mut output = tempfile::tempfile()?;
         let mut command = Command::new(executable);
         command
             .env_remove("NODE_OPTIONS")
             .env_remove("NODE_PATH")
             .env("RUSTUP_AUTO_INSTALL", "0")
             .env("GOTOOLCHAIN", "local")
-            .args(&tool.probe)
-            .stdin(Stdio::null())
-            .stdout(output.try_clone()?)
-            .stderr(output.try_clone()?);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(0x0800_0000);
-        }
-        let mut child = command.spawn()?;
-        let deadline = Instant::now() + Duration::from_secs(if id == "pwsh" { 8 } else { 3 });
-        let status = loop {
-            if let Some(status) = child.try_wait()? {
-                break status;
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                bail!("Version probe timed out");
-            }
-            thread::sleep(Duration::from_millis(10));
-        };
+            .args(&tool.probe);
+        let limit = Duration::from_secs(if id == "pwsh" { 8 } else { 3 });
+        #[cfg(all(windows, not(test)))]
+        let (status, output) = crate::provision::capture_windows(&mut command, limit, 8192, true)?;
+        #[cfg(any(not(windows), test))]
+        let (status, output) = crate::store::capture_direct(&mut command, limit, 8192, true)?;
         ensure!(status.success(), "Version probe failed");
-        use std::io::Seek;
-        output.rewind()?;
-        let mut text = String::new();
-        output.take(8192).read_to_string(&mut text)?;
+        let text = std::str::from_utf8(&output)?;
         text.split_whitespace()
             .map(|word| word.trim_start_matches("go").trim_start_matches('v'))
             .find(|word| version_tuple(word).is_some())
@@ -2850,6 +2856,28 @@ mod tests {
         assert!(version_tuple("1.2.3.4.5").is_none());
         assert!(version_tuple("1.2.3.").is_none());
         assert!(python_clauses(">=3.13,<3.15.0.1").is_none());
+        assert!(version_order("2.56.0.windows.10") > version_order("2.56.0.windows.9"));
+        assert!(version_order("14.44.35207.10") > version_order("14.44.35207.9"));
+    }
+
+    #[test]
+    fn cargo_source_receipt_requires_complete_matching_provenance() -> Result<()> {
+        let mut receipt: Receipt = serde_json::from_value(serde_json::json!({
+            "schema":1,"tool":"cargo-audit","version":"99.0.0","executable":"bin/audit.exe",
+            "executable_sha256":"a".repeat(64), "provider":"cargo_source"
+        }))?;
+        assert!(!receipt.valid_provenance(&[]));
+        let proof = crate::provision::CargoSourceReview {
+            snapshot_sha256: "a".repeat(64),
+            lock_sha256: "b".repeat(64),
+            environment_sha256: "c".repeat(64),
+        };
+        receipt.package_sha256 = Some(proof.digest()?);
+        receipt.source_review = Some(proof);
+        assert!(receipt.valid_provenance(&[]));
+        receipt.source_review.as_mut().unwrap().lock_sha256 = "d".repeat(64);
+        assert!(!receipt.valid_provenance(&[]));
+        Ok(())
     }
 
     #[test]
