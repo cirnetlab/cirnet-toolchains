@@ -4,10 +4,10 @@ export LC_ALL=C
 umask 077
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
-[[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || fail "Use Ubuntu 24.04 x64."
+[[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || fail "Use Ubuntu 24.04 or 26.04 LTS x64."
 [[ $(id -u) != 0 ]] || fail "Run Toolchains as an ordinary user."
-grep -Fxq 'ID=ubuntu' /etc/os-release && grep -Fxq 'VERSION_ID="24.04"' /etc/os-release ||
-    fail "Use Ubuntu 24.04 LTS x64."
+grep -Fxq 'ID=ubuntu' /etc/os-release && grep -Eq '^VERSION_ID="(24\.04|26\.04)"$' /etc/os-release ||
+    fail "Use Ubuntu 24.04 or 26.04 LTS x64."
 
 checkout=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 data=${XDG_DATA_HOME:-"$HOME/.local/share"}
