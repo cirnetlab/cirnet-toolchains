@@ -301,9 +301,9 @@ impl Package {
         review: &CargoSourceReview,
     ) -> bool {
         let Provider::CargoSource {
+            source,
             lock_sha256,
             executable,
-            ..
         } = &self.provider
         else {
             return false;
@@ -311,6 +311,10 @@ impl Package {
         self.matches_version(&receipt.tool, &receipt.version)
             && executable == &receipt.executable
             && lock_sha256 == &review.lock_sha256
+            && Root::local_path(source).ok().is_some_and(|source| {
+                file_digest(&source.join("Cargo.lock")).ok().as_ref() == Some(lock_sha256)
+                    && cargo_snapshot(&source, None).ok().as_ref() == Some(&review.snapshot_sha256)
+            })
     }
 
     fn requires_approval(&self) -> bool {
@@ -580,8 +584,17 @@ pub(crate) fn preview(
                 disposition = "manual";
                 package = None;
             } else {
-                let (_, review) = review_cargo_source(registry, source, lock_sha256)?;
-                selected.source_review = Some(review);
+                let (build, review) = review_cargo_source(registry, source, lock_sha256)?;
+                if build.missing.is_empty() && build.tools.iter().any(|tool| tool.tool == "cargo") {
+                    selected.source_review = Some(review);
+                } else {
+                    owner_action = Some(format!(
+                        "Provision the Cargo build environment at {} and review a fresh preview for {tool}.",
+                        crate::store::display_path(source)
+                    ));
+                    disposition = "manual";
+                    package = None;
+                }
             }
         }
         let requires_approval = package.as_ref().is_some_and(Package::requires_approval);
@@ -904,7 +917,7 @@ fn validate_final_identities(
     Ok(())
 }
 
-fn cargo_snapshot(root: &Path, output: Option<&Path>) -> Result<String> {
+pub(crate) fn cargo_snapshot(root: &Path, output: Option<&Path>) -> Result<String> {
     let mut pending = vec![PathBuf::new()];
     let mut files = std::collections::BTreeMap::new();
     let mut total = 0u64;

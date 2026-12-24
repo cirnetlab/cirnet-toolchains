@@ -2870,9 +2870,15 @@ mod tests {
             "executable_sha256":"a".repeat(64), "provider":"cargo_source"
         }))?;
         assert!(!receipt.valid_provenance(&[]));
+        let fixture = tempfile::tempdir()?;
+        let source = fixture.path().canonicalize()?;
+        let lock = source.join("Cargo.lock");
+        fs::write(&lock, "version = 4")?;
+        fs::write(source.join("build.rs"), "original source")?;
+        let pin = file_digest(&lock)?;
         let proof = crate::provision::CargoSourceReview {
-            snapshot_sha256: "a".repeat(64),
-            lock_sha256: "b".repeat(64),
+            snapshot_sha256: crate::provision::cargo_snapshot(&source, None)?,
+            lock_sha256: pin.clone(),
             environment_sha256: "c".repeat(64),
         };
         receipt.package_sha256 = Some(proof.digest()?);
@@ -2880,12 +2886,17 @@ mod tests {
         let package = |pin: &str| -> Result<crate::provision::Package> {
             Ok(serde_json::from_value(serde_json::json!({
                 "version":"99.0.0",
-                "source":{"provider":"cargo_source","source":std::env::current_dir()?,
+                "source":{"provider":"cargo_source","source":source,
                     "lock_sha256":pin,"executable":"bin/audit.exe"}
             }))?)
         };
-        assert!(receipt.valid_provenance(&[package(&"b".repeat(64))?]));
+        assert!(receipt.valid_provenance(&[package(&pin)?]));
         assert!(!receipt.valid_provenance(&[package(&"c".repeat(64))?]));
+        fs::write(&lock, "version = 4\n# lock changed")?;
+        assert!(!receipt.valid_provenance(&[package(&pin)?]));
+        fs::write(&lock, "version = 4")?;
+        fs::write(source.join("build.rs"), "changed source")?;
+        assert!(!receipt.valid_provenance(&[package(&pin)?]));
         receipt.source_review.as_mut().unwrap().lock_sha256 = "d".repeat(64);
         assert!(!receipt.valid_provenance(&[package(&"d".repeat(64))?]));
         Ok(())

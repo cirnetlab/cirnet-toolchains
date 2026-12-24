@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Match Cargo source receipts to the current configured source and lockfile. Request a fresh per-repository review when Rust must be provisioned first.
+- Repair incomplete LLVM distributions during Update without downgrading the selected compiler.
+
 - Check final tool identities against the reviewed plan and bind Cargo source receipts to staged source, lockfile, build environment and executable digests.
 - Order tool versions by numeric build revision, supervise Windows discovery probes, and discover compatible Visual Studio x64 LLVM distributions.
 
