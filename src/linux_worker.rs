@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 
 const INPUT_LIMIT: usize = 128 * 1024;
 const OUTPUT_LIMIT: usize = 1024 * 1024;
-const CAPTURE_LIMIT: usize = 4 * 1024 * 1024;
+const CAPTURE_LIMIT: usize = crate::source::MAX_INPUT;
 const IO_POLL: Duration = Duration::from_millis(10);
 const POLL: Duration = Duration::from_millis(40);
 

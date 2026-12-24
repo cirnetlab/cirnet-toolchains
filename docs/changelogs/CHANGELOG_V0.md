@@ -4,6 +4,7 @@
 
 ## Unreleased
 
+- Read committed Git inputs up to 16 MiB on Linux while retaining the existing provider, Git metadata and version-probe output limits.
 - Run Linux metadata and version probes through the provider supervisor. Clean up descendants on cancellation, timeout or service interruption, and reject excess provider output even after a successful command exit.
 
 - Match Cargo source receipts to the current configured source and lockfile. Request a fresh per-repository review when Rust must be provisioned first.

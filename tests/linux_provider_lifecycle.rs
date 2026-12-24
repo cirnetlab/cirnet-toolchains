@@ -11,7 +11,8 @@ use std::{
 };
 
 use anyhow::{Context, Result, ensure};
-use serde_json::json;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 #[test]
 fn provider_control_loss_reaps_a_detached_descendant() -> Result<()> {
@@ -94,11 +95,101 @@ fn provider_rejects_oversized_output_and_bounds_its_log() -> Result<()> {
         ("head -c 1048576 /dev/zero; printf x >&2", false),
         ("head -c 1048577 /dev/zero; exec /usr/bin/sleep 20", false),
     ] {
-        let (status, bytes, report) = capture(directory.path(), script, None)?;
+        let (status, bytes, report) = capture(directory.path(), script, Some((limit, true)))?;
         assert_eq!(status.success(), expected_success, "{report}");
         assert_eq!(bytes.len(), limit);
         if !expected_success {
             assert!(report.contains("exceeded the output limit"), "{report}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn committed_input_accepts_sixteen_mib_and_rejects_one_byte_more() -> Result<()> {
+    if unsafe { libc::geteuid() } == 0 {
+        return Ok(());
+    }
+    let directory = tempfile::tempdir()?;
+    let repository = directory.path().join("repository");
+    let state = directory.path().join("state");
+    fs::create_dir(&repository)?;
+    cirnet_toolchains::Root::at(&state)?;
+    fs::write(state.join("client.json"), "{}")?;
+    let git = |args: &[&str]| -> Result<String> {
+        let output = Command::new("/usr/bin/git")
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .current_dir(&repository)
+            .args([
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+            ])
+            .args(args)
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "Git fixture failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+    };
+    git(&["init", "--quiet", "--object-format=sha1"])?;
+    fs::write(
+        repository.join("Cargo.toml"),
+        "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n",
+    )?;
+    let limit = 16 * 1024 * 1024;
+    let mut lock = b"version = 4\n#".to_vec();
+    lock.resize(limit, b' ');
+    for size in [limit, limit + 1] {
+        lock.resize(size, b' ');
+        fs::write(repository.join("Cargo.lock"), &lock)?;
+        git(&["add", "Cargo.toml", "Cargo.lock"])?;
+        git(&["commit", "--quiet", "-m", "Fixture input"])?;
+        let revision = git(&["rev-parse", "HEAD"])?;
+        let request = json!({
+            "version": 1,
+            "request": {
+                "action": "preview",
+                "operation": "verify",
+                "offline": true,
+                "profile": { "repository": repository, "revision": revision }
+            }
+        });
+        let mut child = Command::new(env!("CARGO_BIN_EXE_cirnet-toolchains"))
+            .args(["request", "--local-preview"])
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("CIRNET_TOOLCHAINS_ROOT", &state)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        writeln!(
+            child.stdin.take().context("Missing preview input")?,
+            "{request}"
+        )?;
+        let output = child.wait_with_output()?;
+        ensure!(output.status.success(), "Preview client failed");
+        let reply: Value = serde_json::from_slice(&output.stdout)?;
+        if size == limit {
+            assert_eq!(reply["ok"], true, "{reply}");
+            assert_eq!(
+                reply["result"]["environment"]["inputs"]["Cargo.lock"],
+                format!("{:x}", Sha256::digest(&lock))
+            );
+        } else {
+            assert_eq!(reply["ok"], false, "{reply}");
+            assert!(
+                reply["error"]["message"]
+                    .as_str()
+                    .is_some_and(|message| message
+                        .contains("Committed Toolchains input is too large: Cargo.lock")),
+                "{reply}"
+            );
         }
     }
     Ok(())

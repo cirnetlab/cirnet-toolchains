@@ -10,7 +10,7 @@ use anyhow::{Context, Result, ensure};
 
 use crate::store::{capture, capture_status};
 
-const MAX_INPUT: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_INPUT: usize = 16 * 1024 * 1024;
 const MODULE_CONTAINERS: &[&str] = &[
     "apps",
     "crates",
