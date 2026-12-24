@@ -20,9 +20,7 @@ impl Root {
     fn configured() -> Result<PathBuf> {
         Ok(match env::var_os("CIRNET_TOOLCHAINS_ROOT") {
             Some(path) => PathBuf::from(path),
-            None => PathBuf::from(env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is missing")?)
-                .join("CIRNETLAB")
-                .join("Toolchains"),
+            None => default_state_root()?,
         })
     }
 
@@ -30,19 +28,30 @@ impl Root {
         Self::at(&Self::configured()?)
     }
 
-    #[cfg(windows)]
     pub(crate) fn existing() -> Result<Self> {
         let path = Self::configured()?;
         ensure!(
             path.join("client.json").is_file(),
-            "Initialize Toolchains explicitly with Setup.ps1 before previewing"
+            "Initialize Toolchains with Setup.ps1 or setup.sh before previewing"
         );
+        #[cfg(target_os = "linux")]
+        validate_state_owner(&path)?;
         Ok(Self(Self::local_path(&path)?))
     }
 
     pub fn at(path: &Path) -> Result<Self> {
         let path = Self::validate_local(path)?;
+        #[cfg(windows)]
         fs::create_dir_all(path)?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(path)?;
+            validate_state_owner(path)?;
+        }
         Ok(Self(path.canonicalize()?))
     }
 
@@ -64,6 +73,35 @@ impl Root {
     pub fn path(&self) -> &Path {
         &self.0
     }
+}
+
+#[cfg(target_os = "linux")]
+fn validate_state_owner(path: &Path) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let info = fs::symlink_metadata(path)?;
+    ensure!(
+        info.is_dir() && info.uid() == unsafe { libc::geteuid() } && info.mode() & 0o022 == 0,
+        "Toolchains state must be owned by the current user and protected from other writers"
+    );
+    Ok(())
+}
+
+#[cfg(windows)]
+fn default_state_root() -> Result<PathBuf> {
+    Ok(
+        PathBuf::from(env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is missing")?)
+            .join("CIRNETLAB/Toolchains"),
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn default_state_root() -> Result<PathBuf> {
+    Ok(env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .or_else(|| env::var_os("HOME").map(|path| PathBuf::from(path).join(".local/share")))
+        .context("Set XDG_DATA_HOME or HOME")?
+        .join("cirnetlab/toolchains/linux-x64"))
 }
 
 pub(crate) fn display_path(path: &Path) -> String {

@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- Add reviewed automatic workspace setup, Ubuntu x64 Unix socket transport and a platform-specific package catalog and storage namespace.
+
 - Page large workspace previews, return bounded submission responses, and find journaled jobs by workspace fingerprint.
 - Let declarative tool entries supersede their legacy defaults and diagnose unsupported pnpm and Yarn lockfiles.
 

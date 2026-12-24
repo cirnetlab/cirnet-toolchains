@@ -74,7 +74,6 @@ pub(crate) struct Config {
     pub testing_root: Option<PathBuf>,
     #[serde(default)]
     pub executables: BTreeMap<String, Vec<PathBuf>>,
-    #[cfg(windows)]
     #[serde(default)]
     pub packages: BTreeMap<String, Vec<crate::provision::Package>>,
 }
@@ -160,13 +159,11 @@ fn npm_policy(
     Ok((npm_lock, version))
 }
 
-#[cfg(windows)]
 pub(crate) struct WorkspaceDiscovery {
     pub repositories: BTreeMap<PathBuf, String>,
     pub skipped: BTreeMap<PathBuf, WorkspaceDiagnostic>,
 }
 
-#[cfg(windows)]
 #[derive(Serialize)]
 pub(crate) struct WorkspaceDiagnostic {
     pub reason: String,
@@ -273,6 +270,8 @@ impl Environment {
         {
             paths.extend([root.join("System32"), root]);
         }
+        #[cfg(target_os = "linux")]
+        paths.extend([PathBuf::from("/usr/bin"), PathBuf::from("/bin")]);
         command
             .env("PATH", env::join_paths(paths)?)
             .envs(&self.variables);
@@ -420,29 +419,54 @@ impl Catalog {
 
 impl Registry {
     pub fn open(root: Root) -> Result<Self> {
-        let catalog: Catalog = serde_json::from_str(CATALOG)?;
+        let mut catalog: Catalog = serde_json::from_str(CATALOG)?;
         ensure!(catalog.schema == 1, "Unsupported tool catalog");
+        if cfg!(target_os = "linux") {
+            catalog.tools.get_mut("qt").unwrap().depends =
+                vec!["cmake".into(), "cxx".into(), "pkg-config".into()];
+            catalog.tools.get_mut("qt").unwrap().executable = "qmake6".into();
+            catalog.tools.get_mut("python").unwrap().executable = "python3".into();
+            catalog.tools.get_mut("python").unwrap().tier = Tier::System;
+            catalog.tools.get_mut("pip").unwrap().tier = Tier::System;
+            catalog.tools.get_mut("git").unwrap().tier = Tier::System;
+            catalog.tools.get_mut("cxx").unwrap().depends = vec!["make".into()];
+        }
         catalog.order(catalog.tools.keys().cloned())?;
         let mut config: Config = read_json(&root.path().join("config.json"))?.unwrap_or_default();
-        if config.existing_root.is_none() {
-            config.existing_root =
-                env::var_os("CIRNET_TOOLCHAINS_EXISTING_ROOT").map(PathBuf::from);
+        config.existing_root = env::var_os("CIRNET_TOOLCHAINS_EXISTING_ROOT")
+            .map(PathBuf::from)
+            .or(config.existing_root);
+        if cfg!(target_os = "linux") && config.existing_root.is_none() {
+            config.existing_root = config.testing_root.clone();
         }
+        let platform_store = |path: &Path| {
+            let path = path.join(".cirnet-toolchains");
+            if cfg!(windows) {
+                path
+            } else {
+                path.join("linux-x64")
+            }
+        };
         let configured_store = env::var_os("CIRNET_TOOLCHAINS_MANAGED_ROOT")
             .map(PathBuf::from)
             .or_else(|| config.managed_root.clone());
         let managed = match configured_store {
-            Some(path) => Root::local_path(&path)?.join(".cirnet-toolchains"),
+            Some(path) => platform_store(&Root::local_path(&path)?),
             None => root.path().to_path_buf(),
         };
         let configured_tier = |path: Option<&Path>| -> Result<PathBuf> {
             Ok(match path {
-                Some(path) => Root::local_path(path)?.join(".cirnet-toolchains"),
+                Some(path) => platform_store(&Root::local_path(path)?),
                 None => managed.clone(),
             })
         };
         let development = configured_tier(config.development_root.as_deref())?;
-        let testing = configured_tier(config.testing_root.as_deref())?;
+        let testing_override = env::var_os("CIRNET_TOOLCHAINS_TESTING_ROOT").map(PathBuf::from);
+        let testing = configured_tier(
+            testing_override
+                .as_deref()
+                .or(config.testing_root.as_deref()),
+        )?;
         for (id, candidates) in &config.executables {
             ensure!(
                 catalog.tools.contains_key(id),
@@ -456,15 +480,17 @@ impl Registry {
         if let Some(path) = &config.existing_root {
             ensure!(path.is_absolute(), "Existing tool storage must be absolute");
         }
-        #[cfg(windows)]
         {
+            #[cfg(windows)]
+            let packages = include_str!("../registry/windows-x64.json");
+            #[cfg(target_os = "linux")]
+            let packages = include_str!("../registry/linux-x64.json");
             let bundled: BTreeMap<String, Vec<crate::provision::Package>> =
-                serde_json::from_str(include_str!("../registry/windows-x64.json"))?;
+                serde_json::from_str(packages)?;
             for (tool, packages) in bundled {
                 config.packages.entry(tool).or_insert(packages);
             }
         }
-        #[cfg(windows)]
         for (tool, packages) in &config.packages {
             ensure!(
                 catalog
@@ -508,7 +534,6 @@ impl Registry {
         }
     }
 
-    #[cfg(windows)]
     pub(crate) fn has_generation(
         &self,
         tool: &str,
@@ -541,7 +566,6 @@ impl Registry {
         [&self.managed, &self.development, &self.testing]
     }
 
-    #[cfg(windows)]
     pub(crate) fn lock_managed(&self) -> Result<Vec<fs::File>> {
         let mut locks = Vec::new();
         for path in BTreeSet::from(self.stores()) {
@@ -563,7 +587,6 @@ impl Registry {
         Ok(locks)
     }
 
-    #[cfg(windows)]
     pub(crate) fn workspace(
         &self,
         root: &Path,
@@ -635,7 +658,6 @@ impl Registry {
         Ok(result)
     }
 
-    #[cfg(windows)]
     pub(crate) fn workspace_tools(path: &Path) -> Result<Vec<String>> {
         let source = Source::working_tree(path);
         let Some(manifest) = source.read("package.json")? else {
@@ -662,6 +684,11 @@ impl Registry {
             "Commit a reviewed npm package-lock.json for the declared test tools"
         );
         Ok(tools.into_iter().collect())
+    }
+
+    pub(crate) fn git_available(&self) -> bool {
+        self.discover("git", &Requirement::default(), None)
+            .is_some()
     }
 
     pub fn profiles() -> &'static [&'static str] {
@@ -805,8 +832,8 @@ impl Registry {
                     ensure!(
                         targets
                             .iter()
-                            .all(|target| target.as_str() == Some("x86_64-pc-windows-msvc")),
-                        "This Windows x64 resolver does not support the requested Rust target"
+                            .all(|target| target.as_str() == Some(crate::RUST_HOST)),
+                        "This resolver does not support the requested Rust target on the current platform"
                     );
                 }
             }
@@ -829,6 +856,8 @@ impl Registry {
             );
             if cfg!(windows) {
                 requirements.entry("msvc".into()).or_default();
+            } else {
+                requirements.entry("cxx".into()).or_default();
             }
             read("Cargo.lock", &mut inputs)?;
         }
@@ -916,6 +945,10 @@ impl Registry {
                     .map(str::to_owned);
                 if cfg!(windows) {
                     requirements.entry("msvc".into()).or_default();
+                } else {
+                    requirements.entry("cxx".into()).or_default();
+                }
+                {
                     if let Some(qt) = manifest
                         .lines()
                         .find_map(|line| {
@@ -1074,7 +1107,6 @@ impl Registry {
         Ok((requirements, inputs, id))
     }
 
-    #[cfg(windows)]
     pub(crate) fn dependencies(&self, tool: &str) -> &[String] {
         &self.catalog.tools[tool].depends
     }
@@ -1086,7 +1118,6 @@ impl Registry {
         self.catalog.order(tools)
     }
 
-    #[cfg(windows)]
     pub(crate) fn tier_inventory(&self, tier: Option<Tier>) -> serde_json::Value {
         let entries: Vec<_> = self.inventory().into_iter().filter_map(|(id, installed)| {
             let selected = self.tier(&id);
@@ -1435,7 +1466,8 @@ impl Registry {
             }
             if id == "rustup" {
                 let home = env::var_os("CARGO_HOME").map(PathBuf::from).or_else(|| {
-                    env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join(".cargo"))
+                    env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                        .map(|home| PathBuf::from(home).join(".cargo"))
                 });
                 let bootstrap = self.root.path().join("bootstrap").join("cargo");
                 let managed = self.development.join("rust/cargo");
@@ -1448,7 +1480,8 @@ impl Registry {
             }
             if matches!(id, "cargo" | "rustc" | "cargo-clippy" | "rustfmt") {
                 let home = env::var_os("RUSTUP_HOME").map(PathBuf::from).or_else(|| {
-                    env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join(".rustup"))
+                    env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" })
+                        .map(|home| PathBuf::from(home).join(".rustup"))
                 });
                 let homes = [
                     self.development.join("rust/rustup"),
@@ -1459,7 +1492,7 @@ impl Registry {
                 for home in homes {
                     for installed in directories(&home.join("toolchains")).into_iter().rev() {
                         let name = installed.file_name()?.to_string_lossy();
-                        if cfg!(windows) && !name.ends_with("-x86_64-pc-windows-msvc") {
+                        if !name.ends_with(crate::RUST_HOST) {
                             continue;
                         }
                         paths.push((
@@ -1506,8 +1539,11 @@ impl Registry {
                     return None;
                 }
                 let version = self.probe(id, &path).ok()?;
-                #[cfg(windows)]
                 if id == "rustc" && !direct_rust(&path) {
+                    return None;
+                }
+                #[cfg(target_os = "linux")]
+                if id == "qt" && !linux_qt_kit(&path) {
                     return None;
                 }
                 requirement.accepts(&version).then(|| Identity {
@@ -1760,19 +1796,36 @@ impl Registry {
         let manifest = modules.join("playwright-core/browsers.json");
         let metadata: serde_json::Value = read_json(&manifest).ok()??;
         let mut proof = BTreeMap::from([(manifest.clone(), file_digest(&manifest).ok()?)]);
-        for (browser, variants) in [
-            (
-                "chromium",
-                &["chrome-win64/chrome.exe", "chrome-win/chrome.exe"][..],
-            ),
-            (
-                "chromium-headless-shell",
-                &[
-                    "chrome-headless-shell-win64/chrome-headless-shell.exe",
-                    "chrome-headless-shell-win64/headless_shell.exe",
-                ][..],
-            ),
-        ] {
+        let browsers = if cfg!(windows) {
+            [
+                (
+                    "chromium",
+                    &["chrome-win64/chrome.exe", "chrome-win/chrome.exe"][..],
+                ),
+                (
+                    "chromium-headless-shell",
+                    &[
+                        "chrome-headless-shell-win64/chrome-headless-shell.exe",
+                        "chrome-headless-shell-win64/headless_shell.exe",
+                    ][..],
+                ),
+            ]
+        } else {
+            [
+                (
+                    "chromium",
+                    &["chrome-linux64/chrome", "chrome-linux/chrome"][..],
+                ),
+                (
+                    "chromium-headless-shell",
+                    &[
+                        "chrome-headless-shell-linux64/chrome-headless-shell",
+                        "chrome-headless-shell-linux64/headless_shell",
+                    ][..],
+                ),
+            ]
+        };
+        for (browser, variants) in browsers {
             let revision = metadata["browsers"]
                 .as_array()?
                 .iter()
@@ -1899,7 +1952,12 @@ impl Registry {
         let path = PathBuf::from(module.rsplit_once(" (python ")?.0)
             .canonicalize()
             .ok()?;
-        if !path.starts_with(python.executable.parent()?) || version_tuple(version).is_none() {
+        let distribution = if cfg!(windows) {
+            python.executable.parent()?
+        } else {
+            python.executable.parent()?.parent()?
+        };
+        if !path.starts_with(distribution) || version_tuple(version).is_none() {
             return None;
         }
         let main = path.join("__main__.py");
@@ -1909,7 +1967,7 @@ impl Registry {
             executable: python.executable.clone(),
             version: version.into(),
             source: "python_distribution".into(),
-            tier: Some(Tier::Development),
+            tier: Some(self.tier("pip")),
             sha256: python.sha256.clone(),
             package_sha256: python.package_sha256.clone(),
             entrypoints: BTreeMap::from([
@@ -1925,6 +1983,12 @@ impl Registry {
             .join(if cfg!(windows) { "npm.cmd" } else { "npm" })
             .canonicalize()
             .ok()?;
+        #[cfg(target_os = "linux")]
+        if node.package_sha256.is_some()
+            && wrapper != bin.parent()?.join("lib/node_modules/npm/bin/npm-cli.js")
+        {
+            return None;
+        }
         let cli = if cfg!(windows) {
             bin.join("node_modules/npm/bin/npm-cli.js")
         } else {
@@ -1998,21 +2062,42 @@ impl Registry {
     }
 }
 
-#[cfg(windows)]
 fn direct_rust(path: &Path) -> bool {
     let Some(root) = path.parent().and_then(Path::parent) else {
         return false;
     };
-    let libraries = root.join("lib/rustlib/x86_64-pc-windows-msvc/lib");
-    directories(&root.join("lib/rustlib"))
-        .contains(&root.join("lib/rustlib/x86_64-pc-windows-msvc"))
-        && fs::read_dir(libraries)
+    let platform = root.join("lib/rustlib").join(crate::RUST_HOST);
+    directories(&root.join("lib/rustlib")).contains(&platform)
+        && fs::read_dir(platform.join("lib"))
             .into_iter()
             .flatten()
             .filter_map(Result::ok)
             .any(|entry| {
                 entry.file_type().is_ok_and(|kind| kind.is_file())
                     && entry.file_name().to_string_lossy().starts_with("libstd-")
+            })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_qt_kit(qmake: &Path) -> bool {
+    let Ok(output) = capture(
+        Command::new(qmake).args(["-query", "QT_INSTALL_LIBS"]),
+        8192,
+    ) else {
+        return false;
+    };
+    let Ok(libs) = std::str::from_utf8(&output) else {
+        return false;
+    };
+    let libs = Path::new(libs.trim());
+    libs.is_absolute()
+        && ["Qt6Widgets", "Qt6Concurrent", "Qt6Test"]
+            .iter()
+            .all(|module| {
+                libs.join("cmake")
+                    .join(module)
+                    .join(format!("{module}Config.cmake"))
+                    .is_file()
             })
 }
 

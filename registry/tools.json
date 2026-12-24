@@ -22,5 +22,8 @@
     "pip": {"tier":"development","executable":"python","probe":[],"depends":["python"]},
     "eslint": {"tier":"testing","executable":"eslint","probe":[],"depends":["npm"]},
     "playwright": {"tier":"testing","executable":"playwright","probe":[],"depends":["npm"]},
-    "vitest": {"tier":"testing","executable":"vitest","probe":[],"depends":["npm"]}
+    "vitest": {"tier":"testing","executable":"vitest","probe":[],"depends":["npm"]},
+    "cxx": {"tier":"system","executable":"c++","probe":["-dumpfullversion"]},
+    "pkg-config": {"tier":"system","executable":"pkg-config","probe":["--version"]},
+    "make": {"tier":"system","executable":"make","probe":["--version"]}
 }}

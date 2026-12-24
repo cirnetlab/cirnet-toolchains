@@ -6,6 +6,7 @@ param(
     [string]$ManagedRoot,
     [string]$DevelopmentRoot,
     [string]$TestingRoot,
+    [switch]$Auto,
     [switch]$Workspace,
     [string]$WorkspaceRoot = (Split-Path -Parent $PSScriptRoot),
     [switch]$PreviewOnly,
@@ -38,6 +39,50 @@ foreach ($path in @($Root, $ExistingRoot, $ManagedRoot, $DevelopmentRoot, $Testi
     if ($path -and $path -notmatch '^[A-Za-z]:[\\/]') { throw 'Use absolute local drive paths.' }
 }
 $Root = [IO.Path]::GetFullPath($Root)
+if ($Auto) {
+    if ($Workspace -or $AddToUserPath -or $AdditionalTool -or $StartService) {
+        throw 'Use -Auto with workspace selection, bootstrap, preview or reviewed submission options.'
+    }
+    if ($PreviewOnly -and ($PreviewId -or $Prebuilt -or $BuildFromSource -or $TestingRoot -or $ExistingRoot -or $DevelopmentRoot -or $ManagedRoot)) {
+        throw 'Auto preview uses the existing client and storage. Initialize explicitly to change them.'
+    }
+    $options = @('workspace-setup', '--anchor', $PSScriptRoot)
+    if ($PSBoundParameters.ContainsKey('WorkspaceRoot')) { $options += @('--workspace-root', $WorkspaceRoot) }
+    foreach ($checkout in $Repository) { $options += @('--repository', $checkout) }
+    if ($Offline) { $options += '--offline' }
+    if ($PreviewId) { $options += @('--preview-id', $PreviewId) }
+    if ($PreviewOnly) {
+        $options += '--preview'
+    } else {
+        $bootstrap = @{}
+        foreach ($key in 'Root','ExistingRoot','ManagedRoot','DevelopmentRoot','SourceRevision','BuildFromSource','Prebuilt','PrebuiltSha256','PrebuiltVersion','Rustup','RustupSha256','Offline') {
+            if ($PSBoundParameters.ContainsKey($key)) { $bootstrap[$key] = $PSBoundParameters[$key] }
+        }
+        try { $null = & $PSCommandPath @bootstrap }
+        catch {
+            if ($Prebuilt -or $BuildFromSource -or $_.Exception.Message -notmatch 'does not match the selected source|SHA-256 verification failed|lacks the bootstrap identity') { throw }
+            $bootstrap.BuildFromSource = $true
+            $null = & $PSCommandPath @bootstrap
+        }
+        $options += '--configure'
+        if ($TestingRoot) { $options += @('--testing-root', $TestingRoot) }
+    }
+    $record = Join-Path $Root 'client.json'
+    if (![IO.File]::Exists($record)) { throw 'Initialize Toolchains before running Auto preview.' }
+    $client = Get-Content -Raw -LiteralPath $record | ConvertFrom-Json
+    if ($client.schema -ne 1 -or $client.sha256 -cnotmatch '^[a-f0-9]{64}$') { throw 'Invalid Toolchains client selection.' }
+    $binary = Join-Path $Root "clients/$($client.sha256)/cirnet-toolchains.exe"
+    if (![IO.File]::Exists($binary) -or (Get-FileHash -LiteralPath $binary -Algorithm SHA256).Hash -ine $client.sha256) {
+        throw 'The selected Toolchains client checksum changed.'
+    }
+    $previousRoot = $env:CIRNET_TOOLCHAINS_ROOT
+    try {
+        $env:CIRNET_TOOLCHAINS_ROOT = $Root
+        & $binary @options
+        if ($LASTEXITCODE) { throw "Workspace setup failed with exit code $LASTEXITCODE." }
+    } finally { $env:CIRNET_TOOLCHAINS_ROOT = $previousRoot }
+    return
+}
 $initialized = [IO.File]::Exists((Join-Path $Root 'client.json'))
 $useSavedClient = $PreviewOnly -or $Workspace
 if ($useSavedClient -and ($Prebuilt -or $BuildFromSource -or $StartService -or $ExistingRoot -or $ManagedRoot -or $DevelopmentRoot -or $TestingRoot -or $Rustup)) {

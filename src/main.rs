@@ -28,11 +28,13 @@ fn run() -> Result<()> {
             Ok(())
         }
         [arg] if arg == "serve" => serve(),
+        [arg, options @ ..] if arg == "workspace-setup" => {
+            cirnet_toolchains::workspace_setup::run(options)
+        }
         #[cfg(windows)]
         [arg] if arg == "__provider-worker" => cirnet_toolchains::provider_worker(),
         [arg] if arg == "request" => request(false, false),
         [arg, flag] if arg == "request" && flag == "--start" => request(true, false),
-        #[cfg(windows)]
         [arg, flag] if arg == "request" && flag == "--local-preview" => request(false, true),
         _ => bail!(
             "Usage: cirnet-toolchains request [--start|--local-preview] | serve | --version | --identity"
@@ -50,21 +52,17 @@ fn request(start: bool, preview: bool) -> Result<()> {
         "Invalid request size"
     );
     let request: Request = serde_json::from_slice(&input).context("Invalid Toolchains request")?;
-    #[cfg(windows)]
     if preview {
         let reply = cirnet_toolchains::preview_request(request);
         println!("{}", serde_json::to_string(&reply)?);
         return Ok(());
     }
-    #[cfg(not(windows))]
-    let _ = preview;
     let reply = client(&request, start)
         .unwrap_or_else(|error| Reply::failure("service_unavailable", format!("{error:#}")));
     println!("{}", serde_json::to_string(&reply)?);
     Ok(())
 }
 
-#[cfg(windows)]
 fn serve() -> Result<()> {
     use std::{fs::OpenOptions, io::Write};
     let root = Root::open()?;
@@ -81,18 +79,6 @@ fn serve() -> Result<()> {
     result
 }
 
-#[cfg(not(windows))]
-fn serve() -> Result<()> {
-    bail!("Toolchains background service requires Windows")
-}
-
-#[cfg(windows)]
 fn client(request: &Request, start: bool) -> Result<Reply> {
     cirnet_toolchains::call(&Root::open()?, request, start)
-}
-
-#[cfg(not(windows))]
-fn client(_: &Request, _: bool) -> Result<Reply> {
-    let _ = std::marker::PhantomData::<Root>;
-    bail!("Toolchains background service requires Windows")
 }

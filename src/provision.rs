@@ -1,7 +1,6 @@
 use std::{
     fs::{self, File},
     io::{self, Read, Write},
-    os::windows::{io::AsRawHandle, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
@@ -11,6 +10,9 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
+#[cfg(windows)]
+use std::os::windows::{io::AsRawHandle, process::CommandExt};
+#[cfg(windows)]
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HANDLE},
     System::JobObjects::{
@@ -63,6 +65,11 @@ enum Provider {
     OfficialTar {
         artifact: Artifact,
         executable: PathBuf,
+        #[serde(
+            default = "default_tar_strip",
+            skip_serializing_if = "is_default_tar_strip"
+        )]
+        strip_components: u8,
     },
     QtOnline {
         artifact: Artifact,
@@ -85,6 +92,14 @@ enum Provider {
     Manual {
         instruction: String,
     },
+}
+
+fn default_tar_strip() -> u8 {
+    1
+}
+
+fn is_default_tar_strip(value: &u8) -> bool {
+    *value == default_tar_strip()
 }
 
 impl Package {
@@ -112,6 +127,7 @@ impl Package {
             | Provider::OfficialTar {
                 artifact,
                 executable,
+                ..
             } => {
                 validate_artifact(artifact)?;
                 validate_executable(executable)?;
@@ -121,6 +137,10 @@ impl Package {
                 installer_version,
                 component,
             } => {
+                ensure!(
+                    cfg!(windows),
+                    "Qt Online Installer is unavailable on this platform"
+                );
                 validate_artifact(artifact)?;
                 ensure!(
                     version_tuple(installer_version).is_some()
@@ -149,6 +169,10 @@ impl Package {
                 artifact,
                 arguments,
             } => {
+                ensure!(
+                    cfg!(windows),
+                    "Windows installer is unavailable on this platform"
+                );
                 validate_artifact(artifact)?;
                 ensure!(
                     arguments.len() <= 32 && arguments.iter().all(|arg| arg.len() <= 2048),
@@ -156,7 +180,8 @@ impl Package {
                 );
             }
             Provider::Winget { package_id } => ensure!(
-                !package_id.starts_with('-')
+                cfg!(windows)
+                    && !package_id.starts_with('-')
                     && !package_id.is_empty()
                     && package_id
                         .bytes()
@@ -225,10 +250,11 @@ impl Package {
 fn validate_executable(path: &Path) -> Result<()> {
     ensure!(
         safe_relative(path)
-            && path
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("exe")),
-        "A provider executable must be a relative .exe path"
+            && (!cfg!(windows)
+                || path
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))),
+        "A provider executable must use a safe platform-relative path"
     );
     Ok(())
 }
@@ -462,8 +488,12 @@ fn rust_package(
         "rustfmt" | "rust-src" | "llvm-tools-preview" => Some(tool),
         _ => return None,
     };
-    let pin: serde_json::Value =
-        serde_json::from_str(include_str!("../registry/bootstrap.json")).ok()?;
+    let pin: serde_json::Value = serde_json::from_str(if cfg!(windows) {
+        include_str!("../registry/bootstrap.json")
+    } else {
+        include_str!("../registry/bootstrap-linux-x64.json")
+    })
+    .ok()?;
     let artifact = Artifact {
         url: pin["rustup"]["url"].as_str()?.into(),
         sha256: pin["rustup"]["sha256"].as_str()?.into(),
@@ -513,11 +543,29 @@ fn owner_action(tool: &str) -> &'static str {
         "windows-sdk" => {
             "Install an x64 Windows SDK with C++ headers, libraries, rc.exe and mt.exe."
         }
+        "make" => "Have the owner provision the Ubuntu build tools (build-essential).",
+        "cxx" => {
+            "Have the owner provision the Ubuntu C++ compiler and development libraries (build-essential)."
+        }
+        "pkg-config" => {
+            "Have the owner provision pkg-config for the selected native development libraries."
+        }
+        "git" if cfg!(target_os = "linux") => {
+            "Have the owner provision Git through Ubuntu's package manager."
+        }
+        "python" | "pip" if cfg!(target_os = "linux") => {
+            "Have the owner provision a compatible Python 3 and pip, or configure their verified user-level distribution."
+        }
+        "qt" if cfg!(target_os = "linux") => {
+            "Select an owner-approved Qt 6 development kit, including Widgets, Concurrent and Test. Configure its qmake6 path if needed."
+        }
         "qt" => {
             "Configure QTDIR for a compatible MSVC x64 Qt kit with Widgets, Concurrent and Test."
         }
         "pip" => "Use a compatible Python runtime that includes pip.",
-        "rustc" | "cargo" => "Install the repository's pinned x64 MSVC Rust toolchain with rustup.",
+        "rustc" | "cargo" => {
+            "Install the repository's pinned native x64 Rust toolchain with rustup."
+        }
         "rust-src" | "llvm-tools-preview" | "rustfmt" | "cargo-clippy" => {
             "Install the requested component into the selected Rust toolchain."
         }
@@ -648,20 +696,21 @@ fn install(
         Provider::OfficialTar {
             artifact,
             executable,
+            strip_components,
         } => {
             let archive = cache(store, root.path(), artifact, offline, stop, log)?;
-            run(
-                Command::new(system_tool("tar.exe")?)
-                    .current_dir(stage.path())
-                    .arg("-xf")
-                    .arg(archive)
-                    .arg("--strip-components=1")
-                    .arg("-C")
-                    .arg(stage.path()),
-                stop,
-                SOURCE_TIMEOUT,
-                log,
-            )?;
+            let mut command = Command::new(system_tool(&exe_name("tar"))?);
+            command
+                .current_dir(stage.path())
+                .env_remove("TAR_OPTIONS")
+                .arg("-xf")
+                .arg(archive)
+                .arg(format!("--strip-components={strip_components}"))
+                .arg("-C")
+                .arg(stage.path());
+            #[cfg(target_os = "linux")]
+            command.args(["--no-same-owner", "--no-same-permissions"]);
+            run(&command, stop, SOURCE_TIMEOUT, log)?;
             (executable, "official_tar", Some(artifact.sha256.clone()))
         }
         Provider::QtOnline {
@@ -874,7 +923,8 @@ fn finish_install(
         "Expected {} but provider reported {found}",
         package.version
     );
-    if tool == "python"
+    if cfg!(windows)
+        && tool == "python"
         && !installed
             .join("Lib/site-packages/pip/__main__.py")
             .is_file()
@@ -896,23 +946,36 @@ fn finish_install(
         let bin = executable
             .parent()
             .context("Node package has no executable directory")?;
-        for descendant in [
-            "npm.cmd",
-            "node_modules/npm/bin/npm-cli.js",
-            "node_modules/npm/package.json",
-        ] {
+        let descendants = if cfg!(windows) {
+            [
+                "npm.cmd",
+                "node_modules/npm/bin/npm-cli.js",
+                "node_modules/npm/package.json",
+            ]
+        } else {
+            [
+                "npm",
+                "../lib/node_modules/npm/bin/npm-cli.js",
+                "../lib/node_modules/npm/package.json",
+            ]
+        };
+        for descendant in descendants {
             let relative = bin.join(descendant);
             let path = installed.join(&relative);
             if path.is_file() {
+                let path = path.canonicalize()?;
                 ensure!(
-                    path.canonicalize()?.starts_with(installed),
+                    path.starts_with(installed),
                     "Node entry point escaped its package"
                 );
-                entrypoints.insert(relative, file_digest(&path)?);
+                entrypoints.insert(
+                    path.strip_prefix(installed)?.to_owned(),
+                    file_digest(&path)?,
+                );
             }
         }
     }
-    if tool == "python" {
+    if cfg!(windows) && tool == "python" {
         for name in [
             "Lib/site-packages/pip/__main__.py",
             "Lib/site-packages/pip/__init__.py",
@@ -926,7 +989,7 @@ fn finish_install(
             entrypoints.insert(relative, file_digest(&path)?);
         }
     }
-    if tool == "qt" {
+    if cfg!(windows) && tool == "qt" {
         let relative = executable.with_file_name("windeployqt.exe");
         let path = installed.join(&relative).canonicalize()?;
         ensure!(
@@ -1034,6 +1097,8 @@ fn install_web(
     if offline {
         command.arg("--offline");
     }
+    #[cfg(target_os = "linux")]
+    command.arg("--no-bin-links");
     run(&command, stop, SOURCE_TIMEOUT, log)?;
     let proof =
         Registry::web_proof(stage.path(), id).context("Installed npm entry points are missing")?;
@@ -1177,10 +1242,23 @@ fn staged_web_lock(id: &str, bytes: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
 }
 
 fn system_tool(name: &str) -> Result<PathBuf> {
-    let root = std::env::var_os("SystemRoot").context("SystemRoot is missing")?;
-    Ok(Root::local_path(&PathBuf::from(root))?
-        .join("System32")
-        .join(name))
+    #[cfg(windows)]
+    {
+        let root = std::env::var_os("SystemRoot").context("SystemRoot is missing")?;
+        Ok(Root::local_path(&PathBuf::from(root))?
+            .join("System32")
+            .join(name))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let executable = Path::new("/usr/bin").join(name);
+        ensure!(
+            executable.is_file(),
+            "Missing system prerequisite: {}",
+            executable.display()
+        );
+        Ok(executable)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1202,7 +1280,8 @@ fn install_rustup(
     let store = registry.package_store("rustc");
     let cargo_home = store.join("rust/cargo");
     let rustup_home = store.join("rust/rustup");
-    let runner = cargo_home.join("bin/rustup.exe");
+    fs::create_dir_all(store)?;
+    let runner = cargo_home.join("bin").join(exe_name("rustup"));
     let configure = |command: &mut Command| {
         command
             .current_dir(store)
@@ -1216,8 +1295,13 @@ fn install_rustup(
     if !runner.is_file() {
         let cached = cache(store, root.path(), artifact, false, stop, log)?;
         let stage = tempfile::tempdir_in(store)?;
-        let installer = stage.path().join("rustup-init.exe");
+        let installer = stage.path().join(exe_name("rustup-init"));
         fs::copy(cached, &installer)?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&installer, fs::Permissions::from_mode(0o700))?;
+        }
         ensure!(
             file_digest(&installer)? == artifact.sha256,
             "Rustup installer bytes changed"
@@ -1229,7 +1313,7 @@ fn install_rustup(
                 "-y",
                 "--no-modify-path",
                 "--default-host",
-                "x86_64-pc-windows-msvc",
+                crate::RUST_HOST,
                 "--default-toolchain",
                 "none",
                 "--profile",
@@ -1259,7 +1343,7 @@ fn install_rustup(
     if tool == "rustup" {
         return Ok(());
     }
-    let target = format!("{version}-x86_64-pc-windows-msvc");
+    let target = format!("{version}-{}", crate::RUST_HOST);
     let mut command = Command::new(runner);
     configure(&mut command);
     command.args([
@@ -1357,10 +1441,7 @@ fn cache(
     );
     let output = tempfile::NamedTempFile::new_in(&folder)?;
     let max = MAX_DOWNLOAD.to_string();
-    // Use Windows' HTTPS client with a fixed invocation and disable local curl configuration.
-    let curl = PathBuf::from(std::env::var_os("SystemRoot").context("SystemRoot is missing")?)
-        .join("System32")
-        .join(exe_name("curl"));
+    let curl = system_tool(&exe_name("curl"))?;
     run(
         Command::new(curl)
             .args([
@@ -1406,8 +1487,10 @@ pub(crate) fn checkpoint(stop: &AtomicBool) -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
 struct ProcessJob(HANDLE);
 
+#[cfg(windows)]
 impl Drop for ProcessJob {
     fn drop(&mut self) {
         // The handle owns the lifetime of the installer's process tree.
@@ -1417,6 +1500,7 @@ impl Drop for ProcessJob {
     }
 }
 
+#[cfg(windows)]
 #[derive(Deserialize, Serialize)]
 struct Invocation {
     program: PathBuf,
@@ -1425,8 +1509,10 @@ struct Invocation {
     environment: Vec<(String, Option<String>)>,
 }
 
+#[cfg(windows)]
 const MAX_INVOCATION: usize = 128 * 1024;
 
+#[cfg(windows)]
 pub fn provider_worker() -> Result<()> {
     ensure!(
         !crate::pipe::current_token_is_elevated()?,
@@ -1466,6 +1552,7 @@ pub fn provider_worker() -> Result<()> {
     Ok(())
 }
 
+#[cfg(windows)]
 fn run(command: &Command, stop: &AtomicBool, limit: Duration, log: &mut File) -> Result<()> {
     checkpoint(stop)?;
     let arguments = command
@@ -1562,6 +1649,66 @@ fn run(command: &Command, stop: &AtomicBool, limit: Duration, log: &mut File) ->
     };
     drop(job);
     use std::io::Seek;
+    (&capture).rewind()?;
+    io::copy(&mut capture.take(1024 * 1024), log)?;
+    ensure!(result.success(), "Provider failed with {result}");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn run(command: &Command, stop: &AtomicBool, limit: Duration, log: &mut File) -> Result<()> {
+    use std::io::Seek;
+    use std::os::unix::process::CommandExt;
+
+    struct ProcessGroup(i32);
+    impl Drop for ProcessGroup {
+        fn drop(&mut self) {
+            // SAFETY: The negative ID selects the isolated child process group.
+            unsafe {
+                libc::kill(-self.0, libc::SIGKILL);
+            }
+        }
+    }
+
+    checkpoint(stop)?;
+    let capture = tempfile::tempfile()?;
+    let mut invocation = Command::new(command.get_program());
+    invocation
+        .args(command.get_args())
+        .current_dir(
+            command
+                .get_current_dir()
+                .context("Provider work directory is required")?,
+        )
+        .stdin(Stdio::null())
+        .stdout(capture.try_clone()?)
+        .stderr(capture.try_clone()?)
+        .process_group(0);
+    for (key, value) in command.get_envs() {
+        if let Some(value) = value {
+            invocation.env(key, value);
+        } else {
+            invocation.env_remove(key);
+        }
+    }
+    let mut child = invocation.spawn()?;
+    let group = ProcessGroup(i32::try_from(child.id())?);
+    let until = Instant::now() + limit;
+    let result = loop {
+        if stop.load(Ordering::Acquire)
+            || Instant::now() >= until
+            || capture.metadata()?.len() > 1024 * 1024
+        {
+            drop(group);
+            let _ = child.wait();
+            bail!("Provider cancelled, timed out or exceeded the output limit");
+        }
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        thread::sleep(Duration::from_millis(50));
+    };
+    drop(group);
     (&capture).rewind()?;
     io::copy(&mut capture.take(1024 * 1024), log)?;
     ensure!(result.success(), "Provider failed with {result}");

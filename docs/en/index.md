@@ -2,6 +2,26 @@
 
 [Tiếng Việt](../vi/index.md) · [README](../../README.md)
 
+## Automatic workspace setup
+
+Run setup from the Toolchains checkout as a standard user.
+
+```powershell
+.\Setup.ps1 -Auto
+.\Setup.ps1 -Auto -PreviewOnly -Offline
+```
+
+```bash
+bash ./setup.sh --auto
+bash ./setup.sh --auto --preview --offline
+```
+
+Automatic setup selects a workspace in this order: an explicit workspace path or `CIRNET_WORKSPACE_ROOT`, the last saved selection, local directories adjacent to the checkout or current directory, then an interactive selection. It verifies each checkout's local Git origin and worktree boundary. Inspect the consolidated plan before confirming. For unattended execution, pass the reviewed fingerprint as `-PreviewId` or `--preview-id` and keep the same repository selection and offline mode. A noninteractive session without a fingerprint only shows the plan.
+
+On Ubuntu 24.04 LTS x64, setup uses `${XDG_DATA_HOME:-$HOME/.local/share}/cirnetlab/toolchains/linux-x64` for the client, service state and development tools. Select an existing `tools-environment` with `--testing-root` or `CIRNET_TOOLCHAINS_TESTING_ROOT`. Setup can reuse the saved or adjacent directory or offer an adjacent default when first run in a terminal. Linux testing artifacts stay in `.cirnet-toolchains/linux-x64` inside that directory. Windows continues using its existing LocalAppData and testing storage layout. Use the platform's explicit storage selection when relocating a retained environment.
+
+On Ubuntu, the bundled catalog pins Node.js, Go, CMake and PowerShell archives. Rustup uses the pinned installer in an isolated location. Have the owner provide Git, a compatible Python and pip, and the native compiler, libraries and Qt kit when required. Source bootstrap also needs a native compiler. A reviewed local Linux executable can be used with `--prebuilt FILE --sha256 HASH`; an HTTPS artifact with an independently reviewed hash is also accepted online. Windows supports its existing prebuilt and source options. System packages and licensed installers require separate approval. Offline setup reuses verified local assets and reports missing prerequisites.
+
 ## Windows x64 setup
 
 Choose a user-owned local directory for managed clients, package generations, cache, logs and JSON state. The default state root is `%LOCALAPPDATA%\CIRNETLAB\Toolchains`. Set `-ManagedRoot` to an existing local directory such as the team's `tools-environment` and `-ExistingRoot` to discover its existing binaries. New package generations and downloads go under the managed root's `.cirnet-toolchains` directory. Jobs, logs and client binaries remain under the state root. Existing state-root generations and verified cache are still eligible for reuse. Bootstrap can infer the directory from a standard CIRNET checkout layout. Existing source checkouts and installation locations stay available to their owners.
@@ -68,4 +88,4 @@ Set `existing_root` in `config.json` or set `CIRNET_TOOLCHAINS_EXISTING_ROOT` be
 
 Run `cirnet-toolchains request [--start]` with one UTF-8 JSON request on standard input and close the input stream. The client emits one JSON response envelope. For example, send `{"version":1,"request":{"action":"status"}}`. A successful response contains `version`, `ok` and `result`. A failed response contains `version`, `ok` and an `error` object with `code` and `message`. The [protocol source](../../src/protocol.rs) defines the complete action and field list. `resolve` accepts an optional full lowercase Git commit in `revision` to read committed inputs from the local object store. Callers can set `verification: true` for verification workloads that do not build Testing's Dashboard. `resolve` and the `profile` used by `preview` and `submit` accept the same `revision`, `verification` and `additional_tools` fields. Jobs retain the profile for recovery, which requires a fresh preview fingerprint. Equivalent active submissions with the same repository, operation, fingerprint, offline mode and approval return the same job ID.
 
-The transport uses local Named Pipes with a 32-bit little-endian frame length, UTF-8 JSON and a 1 MiB frame limit. Windows access controls bind the endpoint to the service user and reject remote clients. The service runs with standard user privileges and exits after 120 idle seconds by default. Set `CIRNET_TOOLCHAINS_IDLE_SECONDS` before starting it to adjust the timeout. The service serializes installers and can answer status, progress and cancellation while a job runs. Status reports the service version, protocol version, executable and SHA-256. The client compares its hash with the authenticated peer executable. A request with `--start` can replace a different build only after its service confirms that it has no active jobs. Requests without `--start` can inspect the mismatch.
+Windows uses local Named Pipes restricted to the service user. Ubuntu uses a Unix socket in an owner-only directory and checks the peer UID on both ends. The transport uses a 32-bit little-endian frame length, UTF-8 JSON and a 1 MiB frame limit. The service runs with standard user privileges and exits after 120 idle seconds by default. Set `CIRNET_TOOLCHAINS_IDLE_SECONDS` before starting it to adjust the timeout. The service serializes installers and can answer status, progress and cancellation while a job runs. Status reports the service version, protocol version, executable and SHA-256. The client compares its hash with the authenticated peer executable. A request with `--start` can replace a different build only after its service confirms that it has no active jobs. Requests without `--start` can inspect the mismatch.

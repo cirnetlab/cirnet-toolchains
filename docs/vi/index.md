@@ -2,6 +2,26 @@
 
 [English](../en/index.md) · [README](../../README.md)
 
+## Thiết lập workspace tự động
+
+Chạy lệnh từ checkout Toolchains bằng tài khoản người dùng tiêu chuẩn.
+
+```powershell
+.\Setup.ps1 -Auto
+.\Setup.ps1 -Auto -PreviewOnly -Offline
+```
+
+```bash
+bash ./setup.sh --auto
+bash ./setup.sh --auto --preview --offline
+```
+
+Setup ưu tiên đường dẫn workspace chỉ định trực tiếp hoặc `CIRNET_WORKSPACE_ROOT`, sau đó dùng lựa chọn đã lưu, tìm trong thư mục gần checkout hoặc thư mục hiện tại, rồi mới hỏi người dùng. Toolchains xác minh Git origin và ranh giới worktree của từng checkout. Xem kế hoạch tổng hợp trước khi xác nhận. Để chạy không tương tác, truyền mã băm đã duyệt bằng `-PreviewId` hoặc `--preview-id`, giữ nguyên danh sách kho mã và chế độ ngoại tuyến. Phiên không tương tác thiếu mã băm chỉ hiển thị kế hoạch.
+
+Trên Ubuntu 24.04 LTS x64, setup lưu client, trạng thái dịch vụ và công cụ phát triển trong `${XDG_DATA_HOME:-$HOME/.local/share}/cirnetlab/toolchains/linux-x64`. Chọn `tools-environment` hiện có qua `--testing-root` hoặc `CIRNET_TOOLCHAINS_TESTING_ROOT`. Setup có thể dùng đường dẫn đã lưu, thư mục liền kề hoặc đề xuất thư mục mặc định trong lần chạy đầu ở terminal. Artifact kiểm thử Linux nằm trong `.cirnet-toolchains/linux-x64` của thư mục đó. Windows tiếp tục dùng LocalAppData và bố cục kho kiểm thử hiện có. Khi di chuyển kho được giữ lại, chỉ định vị trí trên nền tảng tương ứng.
+
+Trên Ubuntu, danh mục ghim gói Node.js, Go, CMake và PowerShell. Rustup dùng trình cài đã ghim trong thư mục riêng. Chủ dự án cung cấp Git, Python và pip tương thích, cùng compiler, thư viện hệ thống và bộ Qt khi cần. Bootstrap từ mã nguồn cũng cần compiler gốc. Có thể dùng client Linux cục bộ đã rà soát với `--prebuilt FILE --sha256 HASH` hoặc dùng URL HTTPS với mã băm được rà soát độc lập khi có mạng. Windows tiếp tục hỗ trợ các lựa chọn từ mã nguồn và bản dựng sẵn hiện có. Cài gói hệ thống và trình cài có giấy phép cần phê duyệt riêng. Chế độ ngoại tuyến dùng lại tài nguyên cục bộ đã xác minh và báo điều kiện còn thiếu.
+
 ## Thiết lập Windows x64
 
 Chọn thư mục cục bộ thuộc quyền người dùng để lưu client, các bản cài, bộ nhớ đệm, nhật ký và trạng thái JSON. Thư mục trạng thái mặc định là `%LOCALAPPDATA%\CIRNETLAB\Toolchains`. Dùng `-ManagedRoot` để chọn một thư mục cục bộ có sẵn như `tools-environment` của nhóm và `-ExistingRoot` để tìm các tệp thực thi hiện có. Các bản cài mới và gói tải về nằm trong thư mục con `.cirnet-toolchains` của thư mục quản lý. Tác vụ, nhật ký và client vẫn nằm ở thư mục trạng thái. Toolchains vẫn có thể tái sử dụng các bản cài và bộ nhớ đệm đã xác minh ở thư mục trạng thái. Bootstrap có thể suy ra đường dẫn từ cách bố trí checkout CIRNET thông thường. Chủ sở hữu tiếp tục quản lý các checkout mã nguồn và thư mục cài đặt hiện có.
@@ -68,4 +88,4 @@ Danh mục đi kèm Windows x64 cấp phát Node.js kèm npm, Go, MinGit, PowerS
 
 Chạy `cirnet-toolchains request [--start]`, gửi một yêu cầu JSON UTF-8 vào stdin rồi đóng luồng vào. Client trả về một phản hồi JSON. Ví dụ `{"version":1,"request":{"action":"status"}}`. Phản hồi thành công chứa `version`, `ok` và `result`. Phản hồi lỗi chứa `version`, `ok` và đối tượng `error` với `code` và `message`. [Mã nguồn giao thức](../../src/protocol.rs) mô tả đầy đủ thao tác và trường dữ liệu. `resolve` nhận tùy chọn `revision` là mã commit Git đầy đủ viết thường để đọc dữ liệu đã commit từ kho đối tượng cục bộ. Bên gọi có thể đặt `verification: true` cho phép kiểm không cần build Dashboard của Testing. `resolve` và `profile` của `preview` và `submit` nhận cùng các trường `revision`, `verification` và `additional_tools`. Tác vụ giữ hồ sơ để phục hồi bằng mã băm của bản xem trước mới. Các yêu cầu đang chạy có cùng kho, thao tác, mã băm, chế độ ngoại tuyến và quyền phê duyệt nhận cùng mã tác vụ.
 
-Giao thức dùng Named Pipe cục bộ với độ dài khung 32 bit little-endian, JSON UTF-8 và giới hạn 1 MiB. Quyền truy cập Windows giới hạn điểm cuối cho người dùng chạy dịch vụ và từ chối máy khách từ xa. Dịch vụ chạy với quyền người dùng tiêu chuẩn và mặc định tự dừng sau 120 giây rảnh. Đặt `CIRNET_TOOLCHAINS_IDLE_SECONDS` trước khi khởi động để thay đổi thời gian chờ. Dịch vụ tuần tự hóa việc cài đặt và vẫn trả lời các yêu cầu về trạng thái, tiến độ và hủy trong khi tác vụ đang chạy. Trạng thái ghi phiên bản dịch vụ, phiên bản giao thức, tệp thực thi và SHA-256. Client so sánh mã băm của mình với tệp thực thi của tiến trình dịch vụ đã xác thực. Yêu cầu có `--start` chỉ thay bản build khác khi dịch vụ xác nhận đã hết tác vụ hoạt động. Yêu cầu thiếu `--start` có thể xem tình trạng khác bản build.
+Windows dùng Named Pipe cục bộ giới hạn cho người dùng chạy dịch vụ. Ubuntu dùng Unix socket trong thư mục riêng của chủ sở hữu và xác minh UID của tiến trình ở cả hai đầu. Giao thức dùng độ dài khung 32 bit little-endian, JSON UTF-8 và giới hạn 1 MiB. Dịch vụ chạy với quyền người dùng tiêu chuẩn và mặc định tự dừng sau 120 giây rảnh. Đặt `CIRNET_TOOLCHAINS_IDLE_SECONDS` trước khi khởi động để thay đổi thời gian chờ. Dịch vụ tuần tự hóa việc cài đặt và vẫn trả lời các yêu cầu về trạng thái, tiến độ và hủy trong khi tác vụ đang chạy. Trạng thái ghi phiên bản dịch vụ, phiên bản giao thức, tệp thực thi và SHA-256. Client so sánh mã băm của mình với tệp thực thi của tiến trình dịch vụ đã xác thực. Yêu cầu có `--start` chỉ thay bản build khác khi dịch vụ xác nhận đã hết tác vụ hoạt động. Yêu cầu thiếu `--start` có thể xem tình trạng khác bản build.

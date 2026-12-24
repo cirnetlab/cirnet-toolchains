@@ -261,11 +261,37 @@ impl Manager {
                             Some(crate::store::display_path(&Root::local_path(&path)?).into());
                     }
                     if let Some(testing) = &config.testing_root {
-                        let retained = testing.join(".cirnet-toolchains/storage.json");
-                        if !retained.exists() {
+                        let retained = testing.join(if cfg!(windows) {
+                            ".cirnet-toolchains/storage.json"
+                        } else {
+                            ".cirnet-toolchains/linux-x64/storage.json"
+                        });
+                        let existing: Option<Value> = read_json(&retained)?;
+                        if let Some(record) = &existing {
+                            ensure!(
+                                record["schema"] == 1 && record["testing_root"].is_string(),
+                                "Invalid retained tool storage record"
+                            );
+                        }
+                        let location = crate::store::display_path(testing);
+                        if existing
+                            .as_ref()
+                            .is_none_or(|record| record["testing_root"] != location)
+                        {
+                            let legacy = config
+                                .existing_root
+                                .as_deref()
+                                .map(crate::store::display_path)
+                                .or_else(|| {
+                                    existing
+                                        .as_ref()?
+                                        .get("existing_root")?
+                                        .as_str()
+                                        .map(str::to_owned)
+                                });
                             write_json(
                                 &retained,
-                                &json!({"schema":1,"testing_root": crate::store::display_path(testing),"existing_root":config.existing_root.as_deref().map(crate::store::display_path)}),
+                                &json!({"schema":1,"testing_root":location,"existing_root":legacy}),
                             )?;
                         }
                     }
