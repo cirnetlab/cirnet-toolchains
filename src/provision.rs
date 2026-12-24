@@ -376,6 +376,14 @@ pub(crate) fn preview(
             (None, _) if operation == Operation::Verify => ("missing", None),
             (None, _) if tool == "npm" && node_will_install => ("bundled", None),
             (None, _)
+                if matches!(tool.as_str(), "clang-tidy" | "llvm-cov")
+                    && steps.iter().any(|step| {
+                        step.tool == "clang" && matches!(step.disposition, "install" | "repair")
+                    }) =>
+            {
+                ("bundled", None)
+            }
+            (None, _)
                 if tool == "cargo"
                     && steps.iter().any(|step| {
                         step.tool == "rustc" && matches!(step.disposition, "install" | "repair")
@@ -409,7 +417,11 @@ pub(crate) fn preview(
             (Some(identity), Some(package))
                 if matches!(operation, Operation::Repair | Operation::Setup)
                     && ((tool == "node" && environment.missing.contains_key("npm"))
-                        || (tool == "python" && environment.missing.contains_key("pip")))
+                        || (tool == "python" && environment.missing.contains_key("pip"))
+                        || (tool == "clang"
+                            && ["clang-tidy", "llvm-cov"]
+                                .iter()
+                                .any(|id| environment.missing.contains_key(*id))))
                     && package.matches_version(&tool, &identity.version) =>
             {
                 ("repair", Some(package))
@@ -586,6 +598,9 @@ fn owner_action(tool: &str) -> &'static str {
             "Install the requested component into the selected Rust toolchain."
         }
         "npm" => "Use a compatible Node.js distribution that includes npm.",
+        "clang" | "clang-tidy" | "llvm-cov" => {
+            "Select a compatible LLVM distribution with the required tools in one bin directory."
+        }
         _ => "Configure a compatible executable or a reviewed package in config.json.",
     }
 }
@@ -981,6 +996,21 @@ fn finish_install(
         )?;
     }
     let mut entrypoints = std::collections::BTreeMap::new();
+    if tool == "clang" {
+        let bin = executable
+            .parent()
+            .context("LLVM executable directory is missing")?;
+        for id in ["clang-tidy", "llvm-cov"] {
+            let path = installed.join(bin).join(exe_name(id));
+            if path.is_file() {
+                let path = path.canonicalize()?;
+                let relative = path
+                    .strip_prefix(installed)
+                    .context("LLVM entry point escaped its package")?;
+                entrypoints.insert(relative.to_owned(), file_digest(&path)?);
+            }
+        }
+    }
     #[cfg(target_os = "linux")]
     if tool == "qt" {
         for file in
@@ -1100,6 +1130,7 @@ fn install_web(
             &selected.repository,
             selected.revision.as_deref(),
             &selected.inputs,
+            id,
         )?
         .context("npm package inputs are missing")?;
     let (manifest, lock) = staged_web_lock(id, &lock)?;

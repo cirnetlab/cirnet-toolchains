@@ -29,15 +29,63 @@ const REPOSITORY_INPUTS: &[&str] = &[
     "package-lock.json",
     "pyproject.toml",
     "requirements.txt",
+    "requirements-verification.lock",
     "pnpm-lock.yaml",
     "yarn.lock",
     "CMakeLists.txt",
-    "desktop/CMakeLists.txt",
+    "Pipfile",
+    "uv.lock",
+    "poetry.lock",
+    "bun.lock",
+    "bun.lockb",
+    "build.gradle",
+    "build.gradle.kts",
+    "pom.xml",
+    "global.json",
     "docs/en/index.md",
     "docs/en/operations/native-candidate.md",
     "en/docs/distribution.md",
     "scripts/check_rtl.py",
     ".github/workflows/native-interface.yml",
+];
+
+const MODULE_INPUTS: &[&str] = &[
+    "cirnet-toolchain.json",
+    "Cargo.toml",
+    "Cargo.lock",
+    "rust-toolchain.toml",
+    "rust-toolchain",
+    "go.mod",
+    "go.sum",
+    "package.json",
+    "package-lock.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "pyproject.toml",
+    "requirements.txt",
+    "requirements-verification.lock",
+    "CMakeLists.txt",
+    "Pipfile",
+    "uv.lock",
+    "poetry.lock",
+    "bun.lock",
+    "bun.lockb",
+    "build.gradle",
+    "build.gradle.kts",
+    "pom.xml",
+    "global.json",
+];
+
+const UNSUPPORTED_INPUTS: &[&str] = &[
+    "Pipfile",
+    "uv.lock",
+    "poetry.lock",
+    "bun.lock",
+    "bun.lockb",
+    "build.gradle",
+    "build.gradle.kts",
+    "pom.xml",
+    "global.json",
 ];
 
 const CATALOG: &str = include_str!("../registry/tools.json");
@@ -84,6 +132,8 @@ pub struct Requirement {
     pub minimum: Option<String>,
     pub exact: Option<String>,
     pub node_engine: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    node_engines: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub python_spec: Option<String>,
 }
@@ -143,10 +193,13 @@ fn npm_policy(
         .as_str()
         .and_then(|manager| manager.strip_prefix("npm@"))
         .map(|version| version.split('+').next().unwrap_or(version).to_owned());
-    ensure!(
-        declared.is_null() || version.is_some(),
-        "Unsupported packageManager in package.json; this Toolchains catalog provides npm"
-    );
+    if !declared.is_null() && version.is_none() {
+        return Err(UnsupportedRequirements(
+            "Unsupported packageManager in package.json; this Toolchains catalog provides npm"
+                .into(),
+        )
+        .into());
+    }
     for (lock, manager) in [("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "Yarn")] {
         if read(lock)?.is_some() {
             if npm_lock || version.is_some() {
@@ -154,7 +207,10 @@ fn npm_policy(
                     "Conflicting package-manager inputs: {lock} and npm metadata. Keep the reviewed lockfile for the selected manager."
                 );
             }
-            bail!("{lock} requires {manager}, which this Toolchains catalog does not support.");
+            return Err(UnsupportedRequirements(format!(
+                "{lock} requires {manager}, which this Toolchains catalog does not support."
+            ))
+            .into());
         }
     }
     Ok((npm_lock, version))
@@ -185,6 +241,17 @@ impl std::fmt::Display for NoToolRequirements {
 }
 
 impl std::error::Error for NoToolRequirements {}
+
+#[derive(Debug)]
+pub(crate) struct UnsupportedRequirements(pub String);
+
+impl std::fmt::Display for UnsupportedRequirements {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UnsupportedRequirements {}
 
 impl Requirement {
     fn apply_constraint(&mut self, tool: &str, constraint: ManifestConstraint) -> Result<()> {
@@ -230,6 +297,10 @@ impl Requirement {
                 .node_engine
                 .as_deref()
                 .is_none_or(|range| node_range(range, version))
+            && self
+                .node_engines
+                .iter()
+                .all(|range| node_range(range, version))
             && self
                 .python_spec
                 .as_deref()
@@ -465,7 +536,7 @@ impl Registry {
             ),
             ("CIRNET_TOOLCHAINS_TESTING_ROOT", &mut config.testing_root),
         ] {
-            if let Some(path) = env::var_os(key) {
+            if let Some(path) = env::var_os(key).filter(|value| !value.is_empty()) {
                 *setting = Some(path.into());
             }
         }
@@ -530,6 +601,12 @@ impl Registry {
             })
         };
         let development = configured_tier(config.development_root.as_deref())?;
+        #[cfg(windows)]
+        let development = if config.development_root.is_none() && config.managed_root.is_none() {
+            root.default_development_store()?.unwrap_or(development)
+        } else {
+            development
+        };
         let testing = configured_tier(config.testing_root.as_deref())?;
         for (id, candidates) in &config.executables {
             ensure!(
@@ -730,34 +807,6 @@ impl Registry {
         Ok(result)
     }
 
-    pub(crate) fn workspace_tools(path: &Path) -> Result<Vec<String>> {
-        let source = Source::working_tree(path);
-        let Some(manifest) = source.read("package.json")? else {
-            return Ok(Vec::new());
-        };
-        let manifest: serde_json::Value = serde_json::from_str(&manifest)?;
-        let (npm_lock, _) = npm_policy(&manifest, |name| source.read(name))?;
-        let tools = [
-            ("eslint", "eslint"),
-            ("vitest", "vitest"),
-            ("playwright", "@playwright/test"),
-            ("playwright", "playwright"),
-        ]
-        .into_iter()
-        .filter(|(_, package)| {
-            ["dependencies", "devDependencies"]
-                .iter()
-                .any(|key| manifest[*key][*package].is_string())
-        })
-        .map(|(id, _)| id.into())
-        .collect::<BTreeSet<_>>();
-        ensure!(
-            tools.is_empty() || npm_lock,
-            "Commit a reviewed npm package-lock.json for the declared test tools"
-        );
-        Ok(tools.into_iter().collect())
-    }
-
     pub(crate) fn git_available(&self) -> bool {
         self.discover("git", &Requirement::default(), None)
             .is_some()
@@ -833,6 +882,7 @@ impl Registry {
                 git.executable.clone(),
                 revision,
                 REPOSITORY_INPUTS,
+                MODULE_INPUTS,
             )?
         } else {
             Source::working_tree(repository)
@@ -844,165 +894,261 @@ impl Registry {
             }
             Ok(text)
         };
-        if let Some(manifest) = read("Cargo.toml", &mut inputs)? {
-            let manifest: toml::Value = toml::from_str(&manifest)?;
-            if let Some(package) = manifest.get("package") {
-                let declared = package
-                    .get("repository")
-                    .and_then(toml::Value::as_str)
-                    .and_then(repository_id);
-                let named = package
-                    .get("name")
-                    .and_then(toml::Value::as_str)
-                    .and_then(|name| match name {
-                        "cirnet-remote-native" => Some("cirnet-remote"),
-                        "cirnet-rules" => Some("cirnet-testing"),
-                        _ => Self::profiles().iter().copied().find(|id| *id == name),
-                    });
-                manifest_ids.extend(declared);
-                manifest_ids.extend(named.map(str::to_owned));
-            }
-            let version = manifest
-                .get("package")
-                .and_then(|v| v.get("rust-version"))
-                .and_then(toml::Value::as_str)
-                .or_else(|| {
-                    manifest
-                        .get("workspace")?
-                        .get("package")?
-                        .get("rust-version")?
-                        .as_str()
-                });
-            let toolchain = read("rust-toolchain.toml", &mut inputs)?
-                .map(|text| toml::from_str::<toml::Value>(&text))
-                .transpose()?;
-            let toolchain = toolchain
-                .as_ref()
-                .and_then(|parsed| parsed.get("toolchain"));
-            let channel = match toolchain {
-                Some(spec) => spec
-                    .get("channel")
-                    .and_then(toml::Value::as_str)
-                    .map(str::to_owned),
-                None => read("rust-toolchain", &mut inputs)?.map(|text| text.trim().to_owned()),
+        let mut modules = source.modules(MODULE_INPUTS)?;
+        if verification {
+            modules.retain(|module| module != "desktop" && !module.starts_with("desktop/"));
+        }
+        let mut module_manifests = Vec::new();
+        for module in std::iter::once("").chain(modules.iter().map(String::as_str)) {
+            let module_path = |name: &str| {
+                if module.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{module}/{name}")
+                }
             };
-            if let Some(spec) = toolchain {
-                if let Some(components) = spec.get("components").and_then(toml::Value::as_array) {
-                    for component in components {
-                        let id = match component.as_str() {
-                            Some("clippy") => "cargo-clippy",
-                            Some("rustfmt") => "rustfmt",
-                            Some("rust-src") => "rust-src",
-                            Some("llvm-tools-preview") => "llvm-tools-preview",
-                            Some("rustc" | "rust-std" | "cargo") => continue,
-                            _ => bail!("Unsupported Rust component {component}"),
-                        };
-                        requirements.entry(id.into()).or_default();
+            let read_module = |name: &str, inputs: &mut BTreeMap<String, String>| {
+                read(&module_path(name), inputs)
+            };
+            for input in UNSUPPORTED_INPUTS {
+                let path = module_path(input);
+                if source.contains(&path)?
+                    && !source.contains(&module_path("cirnet-toolchain.json"))?
+                {
+                    return Err(UnsupportedRequirements(format!("Unsupported project metadata {path}. Declare the reviewed workload in cirnet-toolchain.json.")).into());
+                }
+            }
+            if !module.is_empty()
+                && let Some(text) = read_module("cirnet-toolchain.json", &mut inputs)?
+            {
+                module_manifests.push((
+                    module.to_owned(),
+                    serde_json::from_str::<ToolchainManifest>(&text).with_context(|| {
+                        format!("Read {}", module_path("cirnet-toolchain.json"))
+                    })?,
+                ));
+            }
+            if let Some(manifest) = read_module("Cargo.toml", &mut inputs)? {
+                let manifest: toml::Value = toml::from_str(&manifest)?;
+                if module.is_empty()
+                    && let Some(package) = manifest.get("package")
+                {
+                    let declared = package
+                        .get("repository")
+                        .and_then(toml::Value::as_str)
+                        .and_then(repository_id);
+                    let named = package.get("name").and_then(toml::Value::as_str).and_then(
+                        |name| match name {
+                            "cirnet-remote-native" => Some("cirnet-remote"),
+                            "cirnet-rules" => Some("cirnet-testing"),
+                            _ => Self::profiles().iter().copied().find(|id| *id == name),
+                        },
+                    );
+                    manifest_ids.extend(declared);
+                    manifest_ids.extend(named.map(str::to_owned));
+                }
+                let version = manifest
+                    .get("package")
+                    .and_then(|v| v.get("rust-version"))
+                    .and_then(toml::Value::as_str)
+                    .or_else(|| {
+                        manifest
+                            .get("workspace")?
+                            .get("package")?
+                            .get("rust-version")?
+                            .as_str()
+                    });
+                let toolchain = read_module("rust-toolchain.toml", &mut inputs)?
+                    .map(|text| toml::from_str::<toml::Value>(&text))
+                    .transpose()?;
+                let toolchain = toolchain
+                    .as_ref()
+                    .and_then(|parsed| parsed.get("toolchain"));
+                let channel = match toolchain {
+                    Some(spec) => spec
+                        .get("channel")
+                        .and_then(toml::Value::as_str)
+                        .map(str::to_owned),
+                    None => read_module("rust-toolchain", &mut inputs)?
+                        .map(|text| text.trim().to_owned()),
+                };
+                if let Some(spec) = toolchain {
+                    if let Some(components) = spec.get("components").and_then(toml::Value::as_array)
+                    {
+                        for component in components {
+                            let id = match component.as_str() {
+                                Some("clippy") => "cargo-clippy",
+                                Some("rustfmt") => "rustfmt",
+                                Some("rust-src") => "rust-src",
+                                Some("llvm-tools-preview") => "llvm-tools-preview",
+                                Some("rustc" | "rust-std" | "cargo") => continue,
+                                _ => {
+                                    return Err(UnsupportedRequirements(format!(
+                                        "Unsupported Rust component {component}"
+                                    ))
+                                    .into());
+                                }
+                            };
+                            requirements.entry(id.into()).or_default();
+                        }
+                    }
+                    if let Some(targets) = spec.get("targets").and_then(toml::Value::as_array)
+                        && !targets
+                            .iter()
+                            .all(|target| target.as_str() == Some(crate::RUST_HOST))
+                    {
+                        return Err(UnsupportedRequirements(
+                                    "This resolver does not support the requested Rust target on the current platform".into()
+                                ).into());
                     }
                 }
-                if let Some(targets) = spec.get("targets").and_then(toml::Value::as_array) {
+                if let Some(channel) = &channel {
                     ensure!(
-                        targets
-                            .iter()
-                            .all(|target| target.as_str() == Some(crate::RUST_HOST)),
-                        "This resolver does not support the requested Rust target on the current platform"
+                        version_tuple(channel).is_some()
+                            && channel.bytes().all(|b| b.is_ascii_digit() || b == b'.'),
+                        "Unsupported Rust channel {channel}"
                     );
                 }
+                requirements.entry("cargo".into()).or_default();
+                requirements
+                    .entry("rustc".into())
+                    .or_default()
+                    .apply_constraint(
+                        "rustc",
+                        ManifestConstraint {
+                            minimum: version.map(str::to_owned),
+                            exact: channel,
+                        },
+                    )?;
+                if cfg!(windows) {
+                    requirements.entry("msvc".into()).or_default();
+                } else {
+                    requirements.entry("cxx".into()).or_default();
+                }
+                read_module("Cargo.lock", &mut inputs)?;
             }
-            if let Some(channel) = &channel {
-                ensure!(
-                    version_tuple(channel).is_some()
-                        && channel.bytes().all(|b| b.is_ascii_digit() || b == b'.'),
-                    "Unsupported Rust channel {channel}"
-                );
-            }
-            requirements.insert("cargo".into(), Requirement::default());
-            requirements.insert(
-                "rustc".into(),
-                Requirement {
-                    minimum: version.map(str::to_owned),
-                    exact: channel,
-                    node_engine: None,
-                    python_spec: None,
-                },
-            );
-            if cfg!(windows) {
-                requirements.entry("msvc".into()).or_default();
-            } else {
-                requirements.entry("cxx".into()).or_default();
-            }
-            read("Cargo.lock", &mut inputs)?;
-        }
-        if let Some(manifest) = read("go.mod", &mut inputs)? {
-            manifest_ids.extend(
-                manifest
+            if let Some(manifest) = read_module("go.mod", &mut inputs)? {
+                if module.is_empty() {
+                    manifest_ids.extend(
+                        manifest
+                            .lines()
+                            .find_map(|line| line.strip_prefix("module ").and_then(repository_id)),
+                    );
+                }
+                let minimum = manifest
                     .lines()
-                    .find_map(|line| line.strip_prefix("module ").and_then(repository_id)),
-            );
-            let minimum = manifest
-                .lines()
-                .find_map(|line| line.strip_prefix("go ").map(str::trim));
-            let suggested = manifest
-                .lines()
-                .find_map(|line| line.strip_prefix("toolchain go").map(str::trim));
-            let minimum = [minimum, suggested]
-                .into_iter()
-                .flatten()
-                .max_by_key(|value| version_tuple(value));
-            requirements.insert(
-                "go".into(),
-                Requirement {
-                    minimum: minimum.map(str::to_owned),
-                    exact: None,
-                    node_engine: None,
-                    python_spec: None,
-                },
-            );
-            read("go.sum", &mut inputs)?;
-        }
-        if let Some(manifest) = read("package.json", &mut inputs)? {
-            let parsed: serde_json::Value = serde_json::from_str(&manifest)?;
-            manifest_ids.extend(
-                parsed["repository"]["url"]
-                    .as_str()
-                    .or_else(|| parsed["repository"].as_str())
-                    .and_then(repository_id),
-            );
-            requirements.insert(
-                "node".into(),
-                Requirement {
-                    node_engine: parsed["engines"]["node"].as_str().map(str::to_owned),
-                    python_spec: None,
-                    ..Requirement::default()
-                },
-            );
-            let (npm_lock, npm) = npm_policy(&parsed, |name| read(name, &mut inputs))?;
-            if npm_lock || parsed["scripts"].is_object() || npm.is_some() {
-                requirements.entry("npm".into()).or_default().exact = npm;
+                    .find_map(|line| line.strip_prefix("go ").map(str::trim));
+                let suggested = manifest
+                    .lines()
+                    .find_map(|line| line.strip_prefix("toolchain go").map(str::trim));
+                let minimum = [minimum, suggested]
+                    .into_iter()
+                    .flatten()
+                    .max_by_key(|value| version_tuple(value));
+                requirements
+                    .entry("go".into())
+                    .or_default()
+                    .apply_constraint(
+                        "go",
+                        ManifestConstraint {
+                            minimum: minimum.map(str::to_owned),
+                            exact: None,
+                        },
+                    )?;
+                read_module("go.sum", &mut inputs)?;
             }
-        }
-        if let Some(manifest) = read("pyproject.toml", &mut inputs)? {
-            let manifest: toml::Value = toml::from_str(&manifest)?;
-            let spec = manifest
-                .get("project")
-                .and_then(|p| p.get("requires-python"))
-                .and_then(toml::Value::as_str);
-            if let Some(spec) = spec {
-                ensure!(
-                    python_clauses(spec).is_some(),
-                    "Unsupported Python version constraint {spec}"
-                );
+            if let Some(manifest) = read_module("package.json", &mut inputs)? {
+                let parsed: serde_json::Value = serde_json::from_str(&manifest)?;
+                if module.is_empty() {
+                    manifest_ids.extend(
+                        parsed["repository"]["url"]
+                            .as_str()
+                            .or_else(|| parsed["repository"].as_str())
+                            .and_then(repository_id),
+                    );
+                }
+                let node = requirements.entry("node".into()).or_default();
+                if let Some(range) = parsed["engines"]["node"].as_str() {
+                    if node.node_engine.is_none() {
+                        node.node_engine = Some(range.into());
+                    } else if node.node_engine.as_deref() != Some(range)
+                        && !node.node_engines.iter().any(|previous| previous == range)
+                    {
+                        node.node_engines.push(range.into());
+                    }
+                }
+                let (npm_lock, npm) = npm_policy(&parsed, |name| read_module(name, &mut inputs))?;
+                if npm_lock || parsed["scripts"].is_object() || npm.is_some() {
+                    requirements
+                        .entry("npm".into())
+                        .or_default()
+                        .apply_constraint(
+                            "npm",
+                            ManifestConstraint {
+                                minimum: None,
+                                exact: npm,
+                            },
+                        )?;
+                }
+                for (tool, packages) in [
+                    ("eslint", &["eslint"][..]),
+                    ("vitest", &["vitest"][..]),
+                    ("playwright", &["@playwright/test", "playwright"][..]),
+                ] {
+                    if !packages.iter().any(|package| {
+                        ["dependencies", "devDependencies"]
+                            .iter()
+                            .any(|field| parsed[*field][*package].is_string())
+                    }) {
+                        continue;
+                    }
+                    ensure!(
+                        npm_lock,
+                        "{tool} in {} needs a reviewed package-lock.json",
+                        if module.is_empty() {
+                            "the repository root"
+                        } else {
+                            module
+                        }
+                    );
+                    requirements.entry(tool.into()).or_default();
+                    let lock = module_path("package-lock.json");
+                    let prefix = format!("npm-tool/{tool}/");
+                    ensure!(
+                        !inputs.keys().any(|key| key.starts_with(&prefix)),
+                        "Conflicting npm module lockfiles for {tool}; select a single owner module"
+                    );
+                    inputs.insert(format!("{prefix}{lock}"), inputs[&lock].clone());
+                }
             }
-            requirements.entry("python".into()).or_default().python_spec = spec.map(str::to_owned);
-            requirements.entry("pip".into()).or_default();
-        } else if read("requirements.txt", &mut inputs)?.is_some() {
-            requirements.entry("pip".into()).or_default();
-        }
-        for file in ["CMakeLists.txt", "desktop/CMakeLists.txt"] {
-            if file == "desktop/CMakeLists.txt" && verification {
-                continue;
+            if let Some(manifest) = read_module("pyproject.toml", &mut inputs)? {
+                let manifest: toml::Value = toml::from_str(&manifest)?;
+                let spec = manifest
+                    .get("project")
+                    .and_then(|p| p.get("requires-python"))
+                    .and_then(toml::Value::as_str);
+                if let Some(spec) = spec {
+                    ensure!(
+                        python_clauses(spec).is_some(),
+                        "Unsupported Python version constraint {spec}"
+                    );
+                }
+                let python = requirements.entry("python".into()).or_default();
+                if let Some(spec) = spec {
+                    python.python_spec = Some(match &python.python_spec {
+                        Some(previous) if previous != spec => format!("{previous},{spec}"),
+                        _ => spec.to_owned(),
+                    });
+                }
+                requirements.entry("pip".into()).or_default();
             }
-            if let Some(manifest) = read(file, &mut inputs)? {
+            let requirements_file = read_module("requirements.txt", &mut inputs)?.is_some();
+            let verification_lock =
+                read_module("requirements-verification.lock", &mut inputs)?.is_some();
+            if requirements_file || verification_lock {
+                requirements.entry("pip".into()).or_default();
+            }
+            if let Some(manifest) = read_module("CMakeLists.txt", &mut inputs)? {
                 let minimum = manifest
                     .lines()
                     .find_map(|line| {
@@ -1020,18 +1166,32 @@ impl Registry {
                 } else {
                     requirements.entry("cxx".into()).or_default();
                 }
-                {
-                    if let Some(qt) = manifest
-                        .lines()
-                        .find_map(|line| {
-                            line.trim()
-                                .strip_prefix("find_package(Qt6 ")
-                                .and_then(|value| value.split_whitespace().next())
-                        })
-                        .filter(|value| version_tuple(value).is_some())
-                    {
-                        requirements.entry("qt".into()).or_default().minimum = Some(qt.into());
+                for line in manifest.lines() {
+                    let Some(arguments) = line.trim().strip_prefix("find_package(") else {
+                        continue;
+                    };
+                    let mut arguments = arguments
+                        .split([')', '#'])
+                        .next()
+                        .unwrap_or_default()
+                        .split_whitespace();
+                    if arguments.next() != Some("Qt6") {
+                        continue;
                     }
+                    let version = arguments
+                        .next()
+                        .filter(|value| version_tuple(value).is_some());
+                    let exact = version.is_some() && arguments.next() == Some("EXACT");
+                    requirements
+                        .entry("qt".into())
+                        .or_default()
+                        .apply_constraint(
+                            "qt",
+                            ManifestConstraint {
+                                minimum: version.filter(|_| !exact).map(str::to_owned),
+                                exact: version.filter(|_| exact).map(str::to_owned),
+                            },
+                        )?;
                 }
                 let cmake = requirements.entry("cmake".into()).or_default();
                 if minimum.as_deref().and_then(version_tuple)
@@ -1127,17 +1287,25 @@ impl Registry {
             }
             _ => {}
         }
-        let has_manifest = explicit.is_some();
-        if let Some(manifest) = explicit {
-            ensure!(
-                manifest.schema == 1,
-                "Unsupported CIRNET toolchain manifest schema"
-            );
+        let has_manifest = explicit.is_some() || !module_manifests.is_empty();
+        for (module, manifest) in explicit
+            .map(|manifest| (String::new(), manifest))
+            .into_iter()
+            .chain(module_manifests)
+        {
+            if manifest.schema != 1 {
+                return Err(UnsupportedRequirements(format!(
+                    "Unsupported CIRNET toolchain manifest schema in {module}"
+                ))
+                .into());
+            }
             for (tool, constraint) in manifest.tools {
-                ensure!(
-                    self.catalog.tools.contains_key(&tool),
-                    "Unsupported tool {tool}; use a Toolchains catalog entry"
-                );
+                if !self.catalog.tools.contains_key(&tool) {
+                    return Err(UnsupportedRequirements(format!(
+                        "Unsupported tool {tool}; use a Toolchains catalog entry"
+                    ))
+                    .into());
+                }
                 let requirement = requirements.entry(tool.clone()).or_default();
                 requirement.apply_constraint(&tool, constraint)?;
             }
@@ -1205,6 +1373,7 @@ impl Registry {
         let rustc = self.discover("rustc", &default, None);
         let node = self.discover("node", &default, None);
         let python = self.discover("python", &default, None);
+        let clang = self.discover("clang", &default, None);
         #[cfg(windows)]
         let mut kit = crate::windows_kit::Kit::detect(
             &default,
@@ -1221,6 +1390,10 @@ impl Registry {
                     "rustc" => rustc.clone(),
                     "node" => node.clone(),
                     "python" => python.clone(),
+                    "clang" => clang.clone(),
+                    "clang-tidy" | "llvm-cov" => clang
+                        .as_ref()
+                        .and_then(|clang| self.llvm_companion(clang, id, &default)),
                     "pip" => python.as_ref().and_then(|tool| self.pip(tool)),
                     "npm" => node.as_ref().and_then(|node| self.npm(node, &default)),
                     "rust-src" | "llvm-tools-preview" => {
@@ -1291,6 +1464,16 @@ impl Registry {
         };
         let mut tools = Vec::new();
         let mut missing = BTreeMap::new();
+        let clang = requirements.get("clang").and_then(|req| {
+            self.discover_matching("clang", req, None, |clang| {
+                ["clang-tidy", "llvm-cov"].into_iter().all(|id| {
+                    requirements
+                        .get(id)
+                        .is_none_or(|req| self.llvm_companion(clang, id, req).is_some())
+                })
+            })
+            .or_else(|| self.discover("clang", req, None))
+        });
         let rustc = requirements
             .get("rustc")
             .and_then(|req| self.discover("rustc", req, None));
@@ -1337,6 +1520,10 @@ impl Registry {
         for (id, requirement) in requirements.clone() {
             let tool = match id.as_str() {
                 "rustc" => rustc.clone(),
+                "clang" => clang.clone(),
+                "clang-tidy" | "llvm-cov" => clang
+                    .as_ref()
+                    .and_then(|clang| self.llvm_companion(clang, &id, &requirement)),
                 "cargo" | "cargo-clippy" | "rustfmt" => rustc
                     .as_ref()
                     .and_then(|rustc| self.discover(&id, &requirement, rustc.executable.parent())),
@@ -1551,9 +1738,14 @@ impl Registry {
                 });
                 let bootstrap = self.root.path().join("bootstrap").join("cargo");
                 let managed = self.development.join("rust/cargo");
-                for home in [managed, bootstrap]
-                    .into_iter()
-                    .chain(home.filter(|home| home.is_absolute()))
+                for home in [
+                    managed,
+                    self.managed.join("rust/cargo"),
+                    self.root.path().join("rust/cargo"),
+                    bootstrap,
+                ]
+                .into_iter()
+                .chain(home.filter(|home| home.is_absolute()))
                 {
                     paths.push((home.join("bin").join(&executable), "rustup".into(), None));
                 }
@@ -1565,6 +1757,8 @@ impl Registry {
                 });
                 let homes = [
                     self.development.join("rust/rustup"),
+                    self.managed.join("rust/rustup"),
+                    self.root.path().join("rust/rustup"),
                     self.root.path().join("bootstrap/rustup"),
                 ]
                 .into_iter()
@@ -1659,15 +1853,27 @@ impl Registry {
     }
 
     pub(crate) fn web_root(&self, inputs: &BTreeMap<String, String>, id: &str) -> Option<PathBuf> {
-        let key = digest(
-            format!(
-                "{}:{}",
-                inputs.get("package.json")?,
-                inputs.get("package-lock.json")?
-            )
-            .as_bytes(),
-        );
+        let (manifest, lock) = Self::web_paths(inputs, id)?;
+        let key = digest(format!("{}:{}", inputs.get(&manifest)?, inputs.get(&lock)?).as_bytes());
         Some(self.testing.join("web").join(key).join(id))
+    }
+
+    fn web_paths(inputs: &BTreeMap<String, String>, id: &str) -> Option<(String, String)> {
+        let prefix = format!("npm-tool/{id}/");
+        let lock = inputs
+            .keys()
+            .find_map(|name| name.strip_prefix(&prefix))
+            .unwrap_or("package-lock.json");
+        let manifest = format!("{}package.json", lock.strip_suffix("package-lock.json")?);
+        (inputs.contains_key(&manifest) && inputs.contains_key(lock))
+            .then(|| (manifest, lock.into()))
+    }
+
+    pub(crate) fn web_lock<'a>(
+        inputs: &'a BTreeMap<String, String>,
+        id: &str,
+    ) -> Option<&'a String> {
+        inputs.get(&Self::web_paths(inputs, id)?.1)
     }
 
     pub(crate) fn web_package(id: &str) -> Option<(&'static str, &'static str)> {
@@ -1689,7 +1895,7 @@ impl Registry {
         let Some((name, _)) = Self::web_package(id) else {
             return Ok(None);
         };
-        let Some((_, lock)) = self.web_inputs(repository, revision, inputs)? else {
+        let Some((_, lock)) = self.web_inputs(repository, revision, inputs, id)? else {
             return Ok(None);
         };
         let lock: serde_json::Value = serde_json::from_slice(&lock)?;
@@ -1704,10 +1910,11 @@ impl Registry {
         repository: &Path,
         revision: Option<&str>,
         inputs: &BTreeMap<String, String>,
+        id: &str,
     ) -> Result<Option<(Vec<u8>, Vec<u8>)>> {
-        if !inputs.contains_key("package.json") || !inputs.contains_key("package-lock.json") {
+        let Some((manifest, lock)) = Self::web_paths(inputs, id) else {
             return Ok(None);
-        }
+        };
         let source = if let Some(revision) = revision {
             let git = self
                 .discover("git", &Requirement::default(), None)
@@ -1716,7 +1923,8 @@ impl Registry {
                 repository,
                 git.executable,
                 revision,
-                &["package.json", "package-lock.json"],
+                &[&manifest, &lock],
+                &[],
             )?
         } else {
             Source::working_tree(repository)
@@ -1732,7 +1940,7 @@ impl Registry {
             );
             Ok(text)
         };
-        Ok(Some((read("package.json")?, read("package-lock.json")?)))
+        Ok(Some((read(&manifest)?, read(&lock)?)))
     }
 
     pub(crate) fn web_proof(root: &Path, id: &str) -> Option<BTreeMap<PathBuf, String>> {
@@ -1970,9 +2178,11 @@ impl Registry {
             return None;
         }
         let shared = self.web_root(inputs, id)?;
+        let (manifest, _) = Self::web_paths(inputs, id)?;
+        let module = repository.join(Path::new(&manifest).parent()?);
         let roots = Self::web_generations(&shared)
             .filter(|path| Self::verified_web(path, id))
-            .chain((revision.is_none() && id != "playwright").then(|| repository.to_path_buf()));
+            .chain((revision.is_none() && id != "playwright").then_some(module));
         for root in roots {
             let modules = root.join("node_modules");
             let package = modules.join(name);
@@ -2005,6 +2215,9 @@ impl Registry {
                                 | "chrome.exe"
                                 | "chrome-headless-shell.exe"
                                 | "headless_shell.exe"
+                                | "chrome"
+                                | "chrome-headless-shell"
+                                | "headless_shell"
                         )
                     )
                 }));
@@ -2020,7 +2233,7 @@ impl Registry {
                     sha256: node.sha256.clone(),
                     source: "npm_lock".into(),
                     tier: Some(Tier::Testing),
-                    package_sha256: inputs.get("package-lock.json").cloned(),
+                    package_sha256: Self::web_lock(inputs, id).cloned(),
                     entrypoints,
                 },
                 browsers,
@@ -2106,6 +2319,47 @@ impl Registry {
             tier: Some(Tier::Development),
             package_sha256: node.package_sha256.clone(),
             entrypoints: BTreeMap::from([(cli.clone(), file_digest(&cli).ok()?)]),
+        })
+    }
+
+    fn llvm_companion(
+        &self,
+        clang: &Identity,
+        id: &str,
+        requirement: &Requirement,
+    ) -> Option<Identity> {
+        let executable = clang
+            .executable
+            .parent()?
+            .join(exe_name(id))
+            .canonicalize()
+            .ok()?;
+        let sha256 = self.observed_digest(&executable).ok()?;
+        if clang.package_sha256.is_some() {
+            let generation = clang.executable.ancestors().find_map(|root| {
+                let receipt: Receipt = read_json(&root.join("receipt.json")).ok()??;
+                (receipt.tool == "clang").then_some((root, receipt))
+            })?;
+            let relative = executable.strip_prefix(generation.0).ok()?;
+            if generation.1.entrypoints.get(relative) != Some(&sha256) {
+                return None;
+            }
+        }
+        let version = self.probe(id, &executable).ok()?;
+        if version_tuple(&clang.version) != version_tuple(&version)
+            || !requirement.accepts(&version)
+        {
+            return None;
+        }
+        Some(Identity {
+            tool: id.into(),
+            executable,
+            version,
+            sha256,
+            source: "llvm_distribution".into(),
+            tier: Some(Tier::Testing),
+            package_sha256: clang.package_sha256.clone(),
+            entrypoints: BTreeMap::new(),
         })
     }
 
@@ -2650,4 +2904,80 @@ fn retained_browser_proof_requires_a_single_prefix_and_every_hash() {
     recorded.remove(&old.join(lock));
     recorded.insert(new.join(lock), "lock".into());
     assert!(!retained_browser_proof(new, &recorded, &expected));
+}
+#[test]
+fn module_requirements_and_lockfiles_are_shared_by_resolution() -> Result<()> {
+    let scratch = tempfile::tempdir()?;
+    let repo = scratch.path().join("project");
+    fs::create_dir_all(repo.join("packages/frontend"))?;
+    fs::create_dir_all(repo.join("tools/rust"))?;
+    fs::create_dir_all(repo.join("packages/fixtures/untrusted"))?;
+    fs::write(
+        repo.join("tools/rust/Cargo.toml"),
+        "[package]\nname='component'\nrust-version='1.82'\n",
+    )?;
+    fs::write(
+        repo.join("tools/rust/rust-toolchain.toml"),
+        "[toolchain]\nchannel='1.90.0'\ncomponents=['clippy','llvm-tools-preview']\n",
+    )?;
+    fs::write(
+        repo.join("tools/rust/requirements-verification.lock"),
+        "pytest==9.0.0\n",
+    )?;
+    fs::write(
+        repo.join("packages/frontend/package.json"),
+        r#"{"engines":{"node":">=22"},"devDependencies":{"vitest":"3.0.1"}}"#,
+    )?;
+    fs::write(
+        repo.join("packages/frontend/package-lock.json"),
+        r#"{"packages":{"node_modules/vitest":{"version":"3.0.1"}}}"#,
+    )?;
+    fs::write(
+        repo.join("packages/fixtures/untrusted/package.json"),
+        "ignored",
+    )?;
+    let registry = Registry::open(Root::at(&scratch.path().join("state"))?)?;
+    let (requirements, inputs) = registry.requirements(&repo)?;
+    for tool in [
+        "cargo",
+        "cargo-clippy",
+        "llvm-tools-preview",
+        "node",
+        "npm",
+        "python",
+        "pip",
+        "vitest",
+    ] {
+        assert!(requirements.contains_key(tool), "missing {tool}");
+    }
+    assert_eq!(requirements["cargo"].exact.as_deref(), Some("1.90.0"));
+    assert!(!requirements["node"].accepts("21.0.0"));
+    assert_eq!(
+        registry
+            .web_version(&repo, None, "vitest", &inputs)?
+            .as_deref(),
+        Some("3.0.1")
+    );
+    assert_eq!(
+        Registry::web_lock(&inputs, "vitest"),
+        inputs.get("packages/frontend/package-lock.json")
+    );
+    assert!(!inputs.contains_key("packages/fixtures/untrusted/package.json"));
+    fs::write(
+        repo.join("tools/rust/rust-toolchain.toml"),
+        "[toolchain]\nchannel='1.90.0'\n",
+    )?;
+    fs::write(repo.join("Cargo.toml"), "[package]\nname='root'\n")?;
+    fs::write(
+        repo.join("rust-toolchain.toml"),
+        "[toolchain]\nchannel='1.91.0'\n",
+    )?;
+    assert!(
+        registry
+            .requirements(&repo)
+            .unwrap_err()
+            .to_string()
+            .contains("Conflicting exact versions")
+    );
+    Ok(())
 }

@@ -427,12 +427,20 @@ try {
                     catch { [pscustomobject]@{id=$job.id; error=$_.Exception.Message} }
                 })
                 $submission.jobs = $jobs
+                $outcome = $null
+                if ($jobs.Count -gt 0) {
+                    $outcome = (Invoke-ToolchainsRequest @{action='workspace_jobs';fingerprint=$PreviewId}).outcome
+                }
                 $ready = ($jobs.Count -gt 0 -and
                     $submission.failed_to_queue -eq 0 -and
                     $submission.summary.repository_errors -eq 0 -and
                     !$submission.summary.unconfigured_repositories -and
                     $submission.summary.blocked_discovery -eq 0 -and
                     @($jobs | Where-Object { $_.phase -ne 'succeeded' }).Count -eq 0)
+                if ($outcome) {
+                    $ready = $ready -and $outcome.ready
+                    $submission | Add-Member -NotePropertyName outcome -NotePropertyValue $outcome -Force
+                }
                 $submission | Add-Member -NotePropertyName ready -NotePropertyValue $ready -Force
                 $submission
             }
@@ -494,10 +502,10 @@ try {
             if (!$ExistingRoot -and $layout.existing_root -match '^[A-Za-z]:[\\/]') { $ExistingRoot = $layout.existing_root }
         }
         if (!$DevelopmentRoot) {
-            $DevelopmentRoot = if ($settings.development_root) { $settings.development_root }
-                else { Join-Path $env:LOCALAPPDATA 'CIRNETLAB/DevelopmentTools' }
+            $DevelopmentRoot = $settings.development_root
         }
         foreach ($store in $DevelopmentRoot,$TestingRoot) {
+            if (!$store) { continue }
             if ($store -notmatch '^[A-Za-z]:[\\/]') { throw 'Tier storage must be an absolute local drive path.' }
             $null = [IO.Directory]::CreateDirectory($store)
         }

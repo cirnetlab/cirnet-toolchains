@@ -18,10 +18,12 @@ pub struct Root(PathBuf);
 
 impl Root {
     fn configured() -> Result<PathBuf> {
-        Ok(match env::var_os("CIRNET_TOOLCHAINS_ROOT") {
-            Some(path) => PathBuf::from(path),
-            None => default_state_root()?,
-        })
+        Ok(
+            match env::var_os("CIRNET_TOOLCHAINS_ROOT").filter(|value| !value.is_empty()) {
+                Some(path) => PathBuf::from(path),
+                None => default_state_root()?,
+            },
+        )
     }
 
     pub fn open() -> Result<Self> {
@@ -72,6 +74,28 @@ impl Root {
 
     pub fn path(&self) -> &Path {
         &self.0
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn default_development_store(&self) -> Result<Option<PathBuf>> {
+        let Ok(default) = default_state_root().and_then(|path| Self::local_path(&path)) else {
+            return Ok(None);
+        };
+        if default != self.0 {
+            return Ok(None);
+        }
+        let development = default.with_file_name("DevelopmentTools");
+        let store = development.join(".cirnet-toolchains");
+        for path in [&development, &store] {
+            if path.try_exists()? {
+                ensure!(
+                    Self::local_path(path)? == *path && path.is_dir(),
+                    "Invalid default Development tool directory: {}. Select an explicit Development root.",
+                    path.display()
+                );
+            }
+        }
+        Ok(Some(store))
     }
 }
 

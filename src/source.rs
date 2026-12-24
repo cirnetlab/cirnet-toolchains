@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env, fs,
     io::Read,
     path::{Path, PathBuf},
@@ -11,6 +11,47 @@ use anyhow::{Context, Result, ensure};
 use crate::store::{capture, capture_status};
 
 const MAX_INPUT: usize = 16 * 1024 * 1024;
+const MODULE_CONTAINERS: &[&str] = &[
+    "apps",
+    "crates",
+    "desktop",
+    "management",
+    "modules",
+    "native",
+    "packages",
+    "testing",
+    "tools",
+];
+const MAX_MODULE_DEPTH: usize = 3;
+const MAX_MODULE_DIRS: usize = 256;
+
+fn module_input(name: &str, inputs: &[&str]) -> bool {
+    let parts: Vec<_> = name.split('/').collect();
+    parts.len() >= 2
+        && parts.len() <= MAX_MODULE_DEPTH + 1
+        && MODULE_CONTAINERS.contains(&parts[0])
+        && inputs.contains(parts.last().unwrap())
+        && parts[..parts.len() - 1].iter().all(|part| module_dir(part))
+        && crate::registry::safe_relative(Path::new(name))
+}
+
+fn module_dir(name: &str) -> bool {
+    !name.starts_with('.')
+        && !matches!(
+            name,
+            "node_modules"
+                | "target"
+                | "build"
+                | "dist"
+                | "vendor"
+                | "third_party"
+                | "fixtures"
+                | "testdata"
+                | "tests"
+                | "examples"
+                | "docs"
+        )
+}
 
 pub(crate) struct Source<'a> {
     root: &'a Path,
@@ -32,6 +73,7 @@ impl<'a> Source<'a> {
         git: PathBuf,
         revision: &'a str,
         names: &[&str],
+        module_inputs: &[&str],
     ) -> Result<Self> {
         ensure!(
             revision.len() == 40
@@ -58,17 +100,22 @@ impl<'a> Source<'a> {
             "The selected revision is not a local commit"
         );
         let mut list = commit.command(root);
-        list.args(["ls-tree", "-l", "-z", revision, "--"])
+        list.args(["ls-tree", "-r", "-l", "-z", revision, "--"])
             .args(names);
-        let entries = capture(&mut list, 64 * 1024)?;
+        if !module_inputs.is_empty() {
+            list.args(MODULE_CONTAINERS);
+        }
+        let entries = capture(&mut list, 4 * 1024 * 1024)?;
         for entry in std::str::from_utf8(&entries)?.split_terminator('\0') {
             let (metadata, name) = entry.split_once('\t').context("Invalid Git tree entry")?;
+            if !names.contains(&name) && !module_input(name, module_inputs) {
+                continue;
+            }
             let fields: Vec<_> = metadata.split_whitespace().collect();
             ensure!(
                 fields.len() == 4
                     && matches!(fields[0], "100644" | "100755")
-                    && fields[1] == "blob"
-                    && names.contains(&name),
+                    && fields[1] == "blob",
                 "Unsupported committed Toolchains input {name}"
             );
             let size = fields[3].parse::<usize>()?;
@@ -82,6 +129,70 @@ impl<'a> Source<'a> {
             root,
             commit: Some(commit),
         })
+    }
+
+    pub(crate) fn modules(&self, inputs: &[&str]) -> Result<BTreeSet<String>> {
+        let mut modules = BTreeSet::new();
+        if let Some(commit) = &self.commit {
+            modules.extend(
+                commit
+                    .files
+                    .keys()
+                    .filter(|name| module_input(name, inputs))
+                    .map(|name| name.rsplit_once('/').unwrap().0.to_owned()),
+            );
+        } else {
+            let canonical_root = self.root.canonicalize()?;
+            let mut queue: Vec<_> = MODULE_CONTAINERS
+                .iter()
+                .map(|name| ((*name).to_owned(), 1))
+                .collect();
+            let mut visited = 0;
+            while let Some((directory, depth)) = queue.pop() {
+                let path = self.root.join(&directory);
+                let metadata = match fs::symlink_metadata(&path) {
+                    Ok(metadata) => metadata,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => {
+                        return Err(error).with_context(|| format!("Inspect module {directory}"));
+                    }
+                };
+                if !metadata.is_dir()
+                    || path.canonicalize()? != canonical_root.join(&directory)
+                    || fs::symlink_metadata(path.join(".git")).is_ok()
+                {
+                    continue;
+                }
+                visited += 1;
+                ensure!(
+                    visited <= MAX_MODULE_DIRS,
+                    "Too many Toolchains module directories"
+                );
+                if inputs.iter().any(|name| path.join(name).is_file()) {
+                    modules.insert(directory.clone());
+                }
+                if depth < MAX_MODULE_DEPTH {
+                    for child in fs::read_dir(path)? {
+                        let child = child?;
+                        if child.file_type()?.is_dir()
+                            && let Some(name) = child.file_name().to_str()
+                            && module_dir(name)
+                        {
+                            ensure!(
+                                queue.len() + visited < MAX_MODULE_DIRS,
+                                "Too many Toolchains module directories"
+                            );
+                            queue.push((format!("{directory}/{name}"), depth + 1));
+                        }
+                    }
+                }
+            }
+        }
+        ensure!(
+            modules.len() <= MAX_MODULE_DIRS,
+            "Too many Toolchains module directories"
+        );
+        Ok(modules)
     }
 
     pub(crate) fn read(&self, name: &str) -> Result<Option<String>> {
@@ -121,6 +232,13 @@ impl<'a> Source<'a> {
         Ok(Some(
             String::from_utf8(bytes).with_context(|| format!("Read {name}"))?,
         ))
+    }
+
+    pub(crate) fn contains(&self, name: &str) -> Result<bool> {
+        if let Some(commit) = &self.commit {
+            return Ok(commit.files.contains_key(name));
+        }
+        Ok(self.root.join(name).try_exists()?)
     }
 }
 

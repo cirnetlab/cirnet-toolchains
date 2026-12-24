@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+- Separate the default Windows development store from client state and retain older verified installations.
+- Resolve supported nested manifests and npm testing tools through the same workspace, build and verification path.
+- Report partial workspace readiness and verified tool paths, including durable outcomes by reviewed fingerprint.
+
 - Review automatic workspace setup in the service that checks the submitted fingerprint, refresh stale interactive previews, and skip unconfigured auto-discovered checkouts with an explicit diagnostic.
 - Reuse tool observations within one workspace review and reuse skipped entries already present in the preview response.
 

@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use crate::{
     protocol::{Action, MAX_FRAME, Operation, Profile, Reply, WorkspacePage, WorkspaceSection},
     provision::{self, Plan},
-    registry::{Environment, NoToolRequirements, Registry},
+    registry::{Environment, NoToolRequirements, Registry, UnsupportedRequirements},
     store::{Root, read_json, write_json},
 };
 
@@ -108,6 +108,8 @@ struct WorkspaceReview {
     shared_packages: BTreeMap<String, Vec<provision::Package>>,
     #[serde(default)]
     workspace_fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    workspace_summary: Option<Value>,
 }
 
 impl WorkspaceReview {
@@ -120,6 +122,7 @@ impl WorkspaceReview {
             stores: registry.stores().map(std::path::Path::to_owned),
             shared_packages: BTreeMap::new(),
             workspace_fingerprint: String::new(),
+            workspace_summary: None,
         }
     }
 
@@ -165,8 +168,10 @@ impl WorkspaceReview {
                     .flatten()
                     .chain(selected.iter())
                     .any(|package| {
-                        package
-                            .matches_workspace_identity(tool, self.inputs.get("package-lock.json"))
+                        package.matches_workspace_identity(
+                            tool,
+                            Registry::web_lock(&self.inputs, &tool.tool),
+                        )
                     })
         })
     }
@@ -615,6 +620,7 @@ impl Manager {
             return Err(WorkspacePreviewChanged.into());
         }
         let mut state = self.state.lock().unwrap();
+        let summary = workspace_counts(&report);
         ensure!(!state.stop, "Service is stopping");
         ensure!(
             state.jobs.values().filter(|job| job.phase.active()).count() + plans.len() <= 512,
@@ -664,6 +670,7 @@ impl Manager {
             }
             let mut review = WorkspaceReview::from_plan(&registry, &plan);
             review.workspace_fingerprint = expected.to_owned();
+            review.workspace_summary = Some(summary.clone());
             for step in &plan.steps {
                 if let Some(candidates) = packages.get(&step.tool) {
                     let compatible: Vec<_> = candidates
@@ -693,7 +700,8 @@ impl Manager {
         Ok(json!({
             "fingerprint": expected,
             "jobs": jobs,
-            "summary": workspace_counts(&report),
+            "summary": summary,
+            "ready": false,
             "failed_to_queue": failed_to_queue,
             "enqueue_error": enqueue_error,
         }))
@@ -708,15 +716,25 @@ impl Manager {
             "Select a workspace preview fingerprint"
         );
         let state = self.state.lock().unwrap();
+        let belongs = |job: &Job| {
+            job.workspace_review
+                .as_ref()
+                .is_some_and(|review| review.workspace_fingerprint == fingerprint)
+        };
+        let mut latest = BTreeMap::new();
+        for job in state.jobs.values().filter(|job| belongs(job)) {
+            latest.insert(&job.profile.repository, job);
+        }
+        let outcome = latest
+            .values()
+            .max_by_key(|job| job.id)
+            .and_then(|job| job.workspace_review.as_ref()?.workspace_summary.as_ref())
+            .map(|summary| workspace_outcome(summary, latest.values().map(|job| job.phase)));
         let mut matching = state
             .jobs
             .range((std::ops::Bound::Excluded(after), std::ops::Bound::Unbounded))
             .map(|(_, job)| job)
-            .filter(|job| {
-                job.workspace_review
-                    .as_ref()
-                    .is_some_and(|review| review.workspace_fingerprint == fingerprint)
-            });
+            .filter(|job| belongs(job));
         let jobs: Vec<_> = matching
             .by_ref()
             .take(128)
@@ -726,7 +744,9 @@ impl Manager {
             .next()
             .and_then(|_| jobs.last())
             .map(|job| &job["id"]);
-        Ok(json!({"fingerprint": fingerprint, "jobs": jobs, "next_after": next}))
+        Ok(
+            json!({"fingerprint": fingerprint, "jobs": jobs, "next_after": next, "outcome": outcome}),
+        )
     }
 
     fn replace(&self, state: &mut State, job: &mut Job) -> Result<()> {
@@ -947,20 +967,13 @@ fn workspace_report(
         .into_iter()
         .map(|(repository, id)| {
             let mut entry = json!({"repository": repository, "repository_id": id});
-            let tools = match Registry::workspace_tools(&repository) {
-                Ok(tools) => tools,
-                Err(error) => {
-                    entry["error"] = format!("{error:#}").into();
-                    return entry;
-                }
-            };
-            entry["additional_tools"] = json!(tools);
+            entry["additional_tools"] = json!([]);
             if preview {
                 let profile = Profile {
                     repository,
                     revision: None,
                     verification: false,
-                    additional_tools: tools,
+                    additional_tools: Vec::new(),
                 };
                 match provision::preview(registry, &profile, Operation::Setup, offline) {
                     Ok(plan) => {
@@ -969,6 +982,19 @@ fn workspace_report(
                             return entry;
                         }
                         entry["ready"] = plan.environment.missing.is_empty().into();
+                        entry["status"] = json!(if plan.steps.is_empty() {
+                            "no_tools"
+                        } else if plan.environment.missing.is_empty() {
+                            "ready"
+                        } else if plan
+                            .steps
+                            .iter()
+                            .any(|step| step.requires_approval || step.owner_action.is_some())
+                        {
+                            "blocked"
+                        } else {
+                            "pending"
+                        });
                         for step in &plan.steps {
                             let installed = plan
                                 .environment
@@ -983,8 +1009,9 @@ fn workspace_report(
                             let Some(version) = version else {
                                 continue;
                             };
-                            let lockfile = Registry::web_package(&step.tool)
-                                .and_then(|_| plan.environment.inputs.get("package-lock.json"));
+                            let lockfile = Registry::web_package(&step.tool).and_then(|_| {
+                                Registry::web_lock(&plan.environment.inputs, &step.tool)
+                            });
                             let key =
                                 json!([step.tool, version, step.package, installed, lockfile])
                                     .to_string();
@@ -1001,9 +1028,18 @@ fn workspace_report(
                         plans.push((profile, plan));
                     }
                     Err(error) if repositories.is_empty() && error.is::<NoToolRequirements>() => {
+                        entry["status"] = "unconfigured".into();
                         entry["unconfigured"] = format!("{error:#}").into();
                     }
-                    Err(error) => entry["error"] = format!("{error:#}").into(),
+                    Err(error) => {
+                        if error.is::<UnsupportedRequirements>() {
+                            entry["unsupported"] = true.into();
+                            entry["status"] = "unsupported".into();
+                        } else {
+                            entry["status"] = "failed".into();
+                        }
+                        entry["error"] = format!("{error:#}").into();
+                    }
                 }
             }
             entry
@@ -1024,16 +1060,16 @@ fn workspace_report(
         offline,
         &entries,
         &skipped,
+        registry.stores(),
     ))?);
     let ready = preview
         && !entries.is_empty()
         && entries.iter().all(|entry| entry["ready"] == true)
         && !discovery_blocked;
-    Ok((
-        json!({"repositories": entries, "fingerprint": fingerprint, "skipped": skipped, "stores": registry.stores(),
-        "tool_groups": groups.into_values().collect::<Vec<_>>(), "ready": ready}),
-        plans,
-    ))
+    let mut report = json!({"repositories": entries, "fingerprint": fingerprint, "skipped": skipped, "stores": registry.stores(),
+        "tool_groups": groups.into_values().collect::<Vec<_>>(), "ready": ready});
+    report["summary"] = workspace_counts(&report);
+    Ok((report, plans))
 }
 
 fn workspace_counts(report: &Value) -> Value {
@@ -1052,11 +1088,50 @@ fn workspace_counts(report: &Value) -> Value {
     json!({
         "repositories": repositories.len(),
         "repository_errors": repositories.iter().filter(|entry| entry.get("error").is_some()).count(),
+        "ready_repositories": repositories.iter().filter(|entry| entry["ready"] == true).count(),
+        "blocked_repositories": repositories.iter().filter(|entry| entry["status"] == "blocked").count(),
+        "pending_repositories": repositories.iter().filter(|entry| entry["status"] == "pending").count(),
+        "failed_repositories": repositories.iter().filter(|entry| entry["error"].is_string() && entry["unsupported"] != true).count(),
+        "planned_repositories": repositories.iter().filter(|entry| entry.get("preview").is_some()).count(),
+        "no_tools_repositories": repositories.iter().filter(|entry| entry["preview"]["steps"].as_array().is_some_and(Vec::is_empty)).count(),
+        "unsupported_repositories": repositories.iter().filter(|entry| entry["unsupported"] == true).count(),
         "unconfigured_repositories": repositories.iter().filter(|entry| entry.get("unconfigured").is_some()).count(),
         "skipped": skipped.len(),
         "blocked_discovery": skipped.iter().filter(|entry| entry["blocked"] == true).count(),
         "tool_groups": groups,
     })
+}
+
+fn workspace_outcome(summary: &Value, phases: impl IntoIterator<Item = Phase>) -> Value {
+    let mut result = summary.clone();
+    let mut ready = 0;
+    let mut pending = 0;
+    let mut blocked = 0;
+    let mut failed = 0;
+    for phase in phases {
+        match phase {
+            Phase::Succeeded => ready += 1,
+            Phase::Blocked => blocked += 1,
+            phase if phase.active() => pending += 1,
+            _ => failed += 1,
+        }
+    }
+    let planned = summary["planned_repositories"].as_u64().unwrap_or_default();
+    result["ready_repositories"] = json!(ready);
+    result["pending_repositories"] = json!(pending);
+    result["blocked_repositories"] = json!(blocked);
+    result["failed_repositories"] =
+        json!(failed + summary["failed_repositories"].as_u64().unwrap_or_default());
+    result["not_queued_repositories"] =
+        json!(planned.saturating_sub(ready + pending + blocked + failed));
+    result["ready"] = json!(
+        ready > 0
+            && ready == planned
+            && summary["repository_errors"] == 0
+            && summary["blocked_discovery"] == 0
+            && summary["unconfigured_repositories"] == 0
+    );
+    result
 }
 
 fn workspace_page(mut report: Value, page: Option<WorkspacePage>) -> Result<Value> {
@@ -1176,4 +1251,28 @@ mod workspace_tests {
         assert!(workspace_page(report, Some(page)).is_err());
         Ok(())
     }
+}
+#[test]
+fn workspace_readiness_requires_every_configured_checkout_and_no_unconfigured_checkout() {
+    let mut summary = json!({
+        "planned_repositories": 2, "repository_errors": 0, "blocked_discovery": 0,
+        "unconfigured_repositories": 1, "skipped": 1,
+    });
+    assert_eq!(
+        workspace_outcome(&summary, [Phase::Succeeded, Phase::Succeeded])["ready"],
+        false
+    );
+    summary["unconfigured_repositories"] = 0.into();
+    let partial = workspace_outcome(&summary, [Phase::Succeeded, Phase::Blocked]);
+    assert_eq!(partial["ready"], false);
+    assert_eq!(partial["ready_repositories"], 1);
+    assert_eq!(partial["blocked_repositories"], 1);
+    assert_eq!(
+        workspace_outcome(&summary, [Phase::Succeeded])["not_queued_repositories"],
+        1
+    );
+    assert_eq!(
+        workspace_outcome(&summary, [Phase::Succeeded, Phase::Succeeded])["ready"],
+        true
+    );
 }

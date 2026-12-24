@@ -64,6 +64,7 @@ Các công cụ chưa có trong danh mục, yêu cầu không tương thích ho�
 Clippy và các thành phần LLVM của Rust do Rustup quản lý cùng toolchain Rust. Qt dùng lại SDK tương thích; nếu cần installer, phải xem xét giấy phép và phê duyệt riêng. Không phải mọi công cụ đều được cài trong mỗi lần setup.
 
 - Windows: trạng thái/client tại `%LOCALAPPDATA%\CIRNETLAB\Toolchains`; kho phát triển mặc định tại `%LOCALAPPDATA%\CIRNETLAB\DevelopmentTools`.
+- Auto đọc các manifest được hỗ trợ trong kho và các module phù hợp. Kết quả báo riêng checkout chưa cấu hình, công cụ còn thiếu và tác vụ hoàn tất. Chỉ báo workspace sẵn sàng đầy đủ khi mọi checkout trong phạm vi đều đạt.
 - Ubuntu: client, trạng thái và kho phát triển dưới `${XDG_DATA_HOME:-$HOME/.local/share}/cirnetlab/toolchains/linux-x64`.
 - Kho kiểm thử: thư mục `tools-environment` được chọn; công cụ nằm dưới `.cirnet-toolchains` (Linux có thư mục nền tảng `linux-x64`).
 

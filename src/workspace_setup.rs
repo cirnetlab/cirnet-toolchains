@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     env, fs,
     io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
@@ -79,7 +80,7 @@ fn confirm(question: &str) -> Result<bool> {
     Ok(answer.trim().eq_ignore_ascii_case("y"))
 }
 
-fn wait_for_job(root: &Root, id: u64) -> Result<bool> {
+fn wait_for_job(root: &Root, id: u64) -> Result<Value> {
     let mut last_phase = String::new();
     loop {
         let detail = checked(crate::call(root, &Request::new(Action::Job { id }), true)?)?;
@@ -94,7 +95,12 @@ fn wait_for_job(root: &Root, id: u64) -> Result<bool> {
             if let Some(error) = detail["error"].as_str() {
                 println!("  {error}");
             }
-            return Ok(phase == "succeeded");
+            if let Some(pending) = detail["pending"].as_object() {
+                for (tool, reason) in pending {
+                    println!("  {tool}: {}", reason.as_str().unwrap_or_default());
+                }
+            }
+            return Ok(detail);
         }
         thread::sleep(Duration::from_millis(750));
     }
@@ -146,7 +152,10 @@ fn bootstrap_git(root: &Root, offline: bool) -> Result<()> {
     });
     let job = checked(crate::call(root, &request, true)?)?;
     let id = job["id"].as_u64().context("Missing Git bootstrap job ID")?;
-    ensure!(wait_for_job(root, id)?, "Git bootstrap did not complete");
+    ensure!(
+        wait_for_job(root, id)?["phase"] == "succeeded",
+        "Git bootstrap did not complete"
+    );
     Ok(())
 }
 
@@ -214,9 +223,11 @@ pub fn run(args: &[String]) -> Result<()> {
             "Workspace discovery requires a verified Git executable. On Windows, review Git bootstrap with Setup.ps1 -Auto. On Ubuntu, have the owner provision Git."
         );
     }
-    let workspace = match explicit
-        .or_else(|| env::var_os("CIRNET_WORKSPACE_ROOT").map(PathBuf::from))
-    {
+    let workspace = match explicit.or_else(|| {
+        env::var_os("CIRNET_WORKSPACE_ROOT")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    }) {
         Some(path) => directory(&path)?,
         None => match saved.as_deref().and_then(|path| directory(path).ok()) {
             Some(path) => path,
@@ -235,8 +246,11 @@ pub fn run(args: &[String]) -> Result<()> {
     }
     if configure {
         let config = Registry::configuration(&root)?;
-        let selected =
-            testing.or_else(|| env::var_os("CIRNET_TOOLCHAINS_TESTING_ROOT").map(PathBuf::from));
+        let selected = testing.or_else(|| {
+            env::var_os("CIRNET_TOOLCHAINS_TESTING_ROOT")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        });
         let explicitly_selected = selected.is_some();
         let expected_testing = config
             .testing_root
@@ -439,17 +453,56 @@ pub fn run(args: &[String]) -> Result<()> {
             "{unresolved} automatically discovered checkout(s) had no declared or detectable Toolchains requirements and were not provisioned."
         );
     }
-    let mut ready = (!jobs.is_empty() || unresolved > 0)
-        && submitted["failed_to_queue"] == 0
-        && submitted["summary"]["repository_errors"] == 0
-        && submitted["summary"]["blocked_discovery"] == 0;
+    let mut tools = BTreeSet::new();
     for job in jobs {
         let id = job["id"].as_u64().context("Invalid workspace job ID")?;
-        ready &= wait_for_job(&root, id)?;
+        let detail = wait_for_job(&root, id)?;
+        if detail["environment_lock"].is_string() {
+            let path = root.path().join("environments").join(format!("{id}.json"));
+            let env: crate::Environment =
+                read_json(&path)?.context("Missing final environment lock")?;
+            ensure!(
+                detail["environment_fingerprint"] == env.fingerprint,
+                "Final environment fingerprint changed"
+            );
+            tools.extend(
+                env.tools
+                    .into_iter()
+                    .map(|tool| (tool.tool, tool.version, tool.executable)),
+            );
+        }
     }
+    if !tools.is_empty() {
+        println!("Verified tools selected by workspace jobs");
+        for (tool, version, executable) in tools {
+            println!(
+                "  {tool} {version}  {}",
+                crate::store::display_path(&executable)
+            );
+        }
+    }
+    let status = if jobs.is_empty() {
+        let mut summary = submitted["summary"].clone();
+        summary["ready"] = json!(false);
+        summary
+    } else {
+        let fingerprint = submitted["fingerprint"]
+            .as_str()
+            .context("Missing workspace fingerprint")?;
+        checked(crate::call(
+            &root,
+            &Request::new(Action::WorkspaceJobs {
+                fingerprint: fingerprint.into(),
+                after: 0,
+            }),
+            true,
+        )?)?["outcome"]
+            .clone()
+    };
+    println!("Workspace outcome {status}");
     ensure!(
-        ready,
-        "Workspace has unresolved requirements or incomplete jobs"
+        status["ready"] == true && submitted["failed_to_queue"] == 0,
+        "Workspace is not fully ready. Review unconfigured checkouts, blocked or failed jobs, and any remaining requirements."
     );
     Ok(())
 }
@@ -499,7 +552,13 @@ fn show_workspace_review(
                     println!("  Not provisioned · no declared or detectable tool requirements");
                 }
                 if let Some(error) = entry["error"].as_str() {
-                    println!("  Blocked. {error}");
+                    let status = match entry["status"].as_str() {
+                        Some("unsupported") => "Unsupported",
+                        Some("failed") => "Failed",
+                        Some("unconfigured") => "Unconfigured",
+                        _ => "Blocked",
+                    };
+                    println!("  {status}. {error}");
                 }
                 if let Some(steps) = entry["preview"]["steps"].as_array() {
                     for step in steps {
