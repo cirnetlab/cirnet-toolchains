@@ -254,6 +254,35 @@ impl std::fmt::Display for UnsupportedRequirements {
 impl std::error::Error for UnsupportedRequirements {}
 
 impl Requirement {
+    fn apply_engine(&mut self, tool: &str, engine: &serde_json::Value) -> Result<()> {
+        if engine.is_null() {
+            return Ok(());
+        }
+        let range = engine
+            .as_str()
+            .filter(|range| {
+                range.split("||").all(|clause| {
+                    !clause.trim().is_empty()
+                        && clause
+                            .split_whitespace()
+                            .all(|part| node_bound(part).is_some())
+                })
+            })
+            .ok_or_else(|| {
+                UnsupportedRequirements(format!(
+                    "Unsupported package.json engines.{tool} constraint: {engine}"
+                ))
+            })?;
+        if self.node_engine.is_none() {
+            self.node_engine = Some(range.into());
+        } else if self.node_engine.as_deref() != Some(range)
+            && !self.node_engines.iter().any(|previous| previous == range)
+        {
+            self.node_engines.push(range.into());
+        }
+        Ok(())
+    }
+
     fn apply_constraint(&mut self, tool: &str, constraint: ManifestConstraint) -> Result<()> {
         for value in [&constraint.minimum, &constraint.exact]
             .into_iter()
@@ -293,10 +322,10 @@ impl Requirement {
                 .zip(version_order(min))
                 .is_some_and(|(actual, minimum)| actual >= minimum)
         }) && self.exact.as_deref().is_none_or(|exact| value == exact)
-            && self
-                .node_engine
-                .as_deref()
-                .is_none_or(|range| node_range(range, version))
+            && self.node_engine.as_deref().is_none_or(|range| {
+                !value.split('+').next().unwrap_or(value).contains('-')
+                    && node_range(range, version)
+            })
             && self
                 .node_engines
                 .iter()
@@ -394,6 +423,33 @@ pub(crate) struct Receipt {
     pub entrypoints: BTreeMap<PathBuf, String>,
 }
 
+impl Receipt {
+    fn valid_provenance(&self, packages: &[crate::provision::Package]) -> bool {
+        if self.provider == "cargo_source" {
+            return self.package_sha256.is_none();
+        }
+        let Some(hash) = self
+            .package_sha256
+            .as_deref()
+            .filter(|hash| crate::provision::valid_digest(hash))
+        else {
+            return false;
+        };
+        if !matches!(
+            self.provider.as_str(),
+            "portable_zip" | "official_tar" | "git_source" | "qt_online"
+        ) {
+            return false;
+        }
+        let mut reviewed = packages
+            .iter()
+            .filter_map(|package| package.receipt_artifact(&self.tool, &self.version))
+            .peekable();
+        reviewed.peek().is_none()
+            || reviewed.any(|(provider, digest)| provider == self.provider && hash == digest)
+    }
+}
+
 pub struct Registry {
     root: Root,
     managed: PathBuf,
@@ -428,6 +484,7 @@ fn python_clauses(spec: &str) -> Option<Vec<VersionClause<'_>>> {
                 .find(|op| clause.starts_with(op))?;
             let value = clause.strip_prefix(op)?.trim();
             if value.is_empty()
+                || value.split('.').count() > 3
                 || !value
                     .bytes()
                     .all(|byte| byte.is_ascii_digit() || byte == b'.')
@@ -1067,28 +1124,25 @@ impl Registry {
                             .and_then(repository_id),
                     );
                 }
-                let node = requirements.entry("node".into()).or_default();
-                if let Some(range) = parsed["engines"]["node"].as_str() {
-                    if node.node_engine.is_none() {
-                        node.node_engine = Some(range.into());
-                    } else if node.node_engine.as_deref() != Some(range)
-                        && !node.node_engines.iter().any(|previous| previous == range)
-                    {
-                        node.node_engines.push(range.into());
-                    }
-                }
+                requirements
+                    .entry("node".into())
+                    .or_default()
+                    .apply_engine("node", &parsed["engines"]["node"])?;
                 let (npm_lock, npm) = npm_policy(&parsed, |name| read_module(name, &mut inputs))?;
-                if npm_lock || parsed["scripts"].is_object() || npm.is_some() {
-                    requirements
-                        .entry("npm".into())
-                        .or_default()
-                        .apply_constraint(
-                            "npm",
-                            ManifestConstraint {
-                                minimum: None,
-                                exact: npm,
-                            },
-                        )?;
+                if npm_lock
+                    || parsed["scripts"].is_object()
+                    || npm.is_some()
+                    || !parsed["engines"]["npm"].is_null()
+                {
+                    let requirement = requirements.entry("npm".into()).or_default();
+                    requirement.apply_engine("npm", &parsed["engines"]["npm"])?;
+                    requirement.apply_constraint(
+                        "npm",
+                        ManifestConstraint {
+                            minimum: None,
+                            exact: npm,
+                        },
+                    )?;
                 }
                 for (tool, packages) in [
                     ("eslint", &["eslint"][..]),
@@ -1394,7 +1448,7 @@ impl Registry {
                     "clang-tidy" | "llvm-cov" => clang
                         .as_ref()
                         .and_then(|clang| self.llvm_companion(clang, id, &default)),
-                    "pip" => python.as_ref().and_then(|tool| self.pip(tool)),
+                    "pip" => python.as_ref().and_then(|tool| self.pip(tool, &default)),
                     "npm" => node.as_ref().and_then(|node| self.npm(node, &default)),
                     "rust-src" | "llvm-tools-preview" => {
                         rustc.as_ref().and_then(|tool| rust_component(id, tool))
@@ -1474,9 +1528,27 @@ impl Registry {
             })
             .or_else(|| self.discover("clang", req, None))
         });
-        let rustc = requirements
-            .get("rustc")
-            .and_then(|req| self.discover("rustc", req, None));
+        let rustc = requirements.get("rustc").and_then(|req| {
+            self.discover_matching("rustc", req, None, |rustc| {
+                [
+                    "cargo",
+                    "cargo-clippy",
+                    "rustfmt",
+                    "rust-src",
+                    "llvm-tools-preview",
+                ]
+                .into_iter()
+                .all(|id| {
+                    requirements.get(id).is_none_or(|req| match id {
+                        "rust-src" | "llvm-tools-preview" => {
+                            rust_component(id, rustc).is_some_and(|tool| req.accepts(&tool.version))
+                        }
+                        _ => self.discover(id, req, rustc.executable.parent()).is_some(),
+                    })
+                })
+            })
+            .or_else(|| self.discover("rustc", req, None))
+        });
         let node = requirements.get("node").and_then(|req| {
             let npm = requirements.get("npm");
             self.discover_matching("node", req, None, |node| {
@@ -1490,7 +1562,7 @@ impl Registry {
                 self.discover_matching("python", req, None, |python| {
                     requirements
                         .get("pip")
-                        .is_none_or(|_| self.pip(python).is_some())
+                        .is_none_or(|req| self.pip(python, req).is_some())
                 })
             })
             .or_else(|| {
@@ -1517,27 +1589,38 @@ impl Registry {
         }
         #[cfg(windows)]
         variables.append(&mut kit.variables);
-        for (id, requirement) in requirements.clone() {
+        for id in self.tool_order(requirements.keys().cloned())? {
+            let requirement = &requirements[&id];
+            if self
+                .dependencies(&id)
+                .iter()
+                .any(|dep| missing.contains_key(dep))
+            {
+                missing.insert(id, requirement.clone());
+                continue;
+            }
             let tool = match id.as_str() {
                 "rustc" => rustc.clone(),
                 "clang" => clang.clone(),
                 "clang-tidy" | "llvm-cov" => clang
                     .as_ref()
-                    .and_then(|clang| self.llvm_companion(clang, &id, &requirement)),
+                    .and_then(|clang| self.llvm_companion(clang, &id, requirement)),
                 "cargo" | "cargo-clippy" | "rustfmt" => rustc
                     .as_ref()
-                    .and_then(|rustc| self.discover(&id, &requirement, rustc.executable.parent())),
+                    .and_then(|rustc| self.discover(&id, requirement, rustc.executable.parent())),
                 "node" => node.clone(),
-                "npm" => node.as_ref().and_then(|node| self.npm(node, &requirement)),
+                "npm" => node.as_ref().and_then(|node| self.npm(node, requirement)),
                 "python" => python.clone(),
-                "pip" => python.as_ref().and_then(|python| self.pip(python)),
+                "pip" => python
+                    .as_ref()
+                    .and_then(|python| self.pip(python, requirement)),
                 "eslint" | "playwright" | "vitest" => self
                     .javascript_tool(
                         &repository,
                         revision,
                         &inputs,
                         &id,
-                        &requirement,
+                        requirement,
                         node.as_ref(),
                     )
                     .map(|(identity, browsers)| {
@@ -1554,8 +1637,9 @@ impl Registry {
                 }
                 #[cfg(windows)]
                 "msvc" | "windows-sdk" | "qt" => kit.tools.remove(id.as_str()),
-                _ => self.discover(&id, &requirement, None),
+                _ => self.discover(&id, requirement, None),
             };
+            let tool = tool.filter(|tool| requirement.accepts(&tool.version));
             match tool {
                 Some(tool) => {
                     #[cfg(target_os = "linux")]
@@ -1587,12 +1671,16 @@ impl Registry {
                     tools.push(tool);
                 }
                 None => {
-                    missing.insert(id, requirement);
+                    missing.insert(id, requirement.clone());
                 }
             }
         }
+        tools.sort_by(|left, right| left.tool.cmp(&right.tool));
         #[cfg(windows)]
-        tools.extend(kit.tools.into_values());
+        tools.extend(kit.tools.into_values().filter(|tool| {
+            (tool.tool.starts_with("msvc-") && !missing.contains_key("msvc"))
+                || (tool.tool == "windows-sdk-mt" && !missing.contains_key("windows-sdk"))
+        }));
         for tool in &mut tools {
             tool.tier = self
                 .catalog
@@ -1705,6 +1793,8 @@ impl Registry {
                     && receipt.tool == id
                     && requirement.accepts(&receipt.version)
                     && safe_relative(&receipt.executable)
+                    && receipt
+                        .valid_provenance(self.config.packages.get(id).map_or(&[], Vec::as_slice))
                 {
                     let path = folder.join(&receipt.executable);
                     if path
@@ -2242,7 +2332,7 @@ impl Registry {
         None
     }
 
-    fn pip(&self, python: &Identity) -> Option<Identity> {
+    fn pip(&self, python: &Identity, requirement: &Requirement) -> Option<Identity> {
         let output = capture(
             Command::new(&python.executable).args(["-I", "-m", "pip", "--version"]),
             4096,
@@ -2261,7 +2351,7 @@ impl Registry {
         } else {
             python.executable.parent()?.parent()?
         };
-        if !path.starts_with(distribution) || version_tuple(version).is_none() {
+        if !path.starts_with(distribution) || !requirement.accepts(version) {
             return None;
         }
         let main = path.join("__main__.py");
@@ -2597,22 +2687,27 @@ pub(crate) fn version_tuple(value: &str) -> Option<ToolVersion> {
         parts.next()?.parse().ok()?,
         parts.next().map_or(Some(0), |s| s.parse().ok())?,
     );
-    // Windows Git appends a vendor suffix to an otherwise standard version.
-    if let Some(suffix) = parts.next()
-        && suffix != "windows"
-        && !suffix.bytes().all(|b| b.is_ascii_digit())
-    {
-        return None;
+    match parts.next() {
+        // Windows Git appends a vendor build to an otherwise standard version.
+        Some("windows") => {
+            parts.next()?.parse::<u64>().ok()?;
+        }
+        Some(build) => {
+            build.parse::<u64>().ok()?;
+        }
+        None => {}
     }
-    Some(version)
+    parts.next().is_none().then_some(version)
 }
 
-fn version_order(value: &str) -> Option<(ToolVersion, u64)> {
+pub(crate) fn version_order(value: &str) -> Option<(ToolVersion, u64)> {
     Some((
         version_tuple(value)?,
         value
+            .split(['-', '+'])
+            .next()?
             .split('.')
-            .nth(3)
+            .nth(if value.contains(".windows.") { 4 } else { 3 })
             .and_then(|part| part.parse().ok())
             .unwrap_or(0),
     ))
@@ -2622,40 +2717,70 @@ fn node_range(range: &str, version: (u64, u64, u64)) -> bool {
     range.split("||").any(|clause| {
         !clause.trim().is_empty()
             && clause.split_whitespace().all(|part| {
-                if part == "*" {
-                    return true;
-                }
-                let raw = part.trim_start_matches(['<', '>', '=', '^', '~']);
-                let bound =
-                    version_tuple(raw).or_else(|| raw.parse().ok().map(|major| (major, 0, 0)));
-                let Some(bound) = bound else {
+                let Some((op, bound, precision)) = node_bound(part) else {
                     return false;
                 };
-                match &part[..part.len() - raw.len()] {
+                let same_prefix = precision == 0
+                    || (version.0 == bound.0
+                        && (precision == 1 || version.1 == bound.1)
+                        && (precision <= 2 || version.2 == bound.2));
+                match op {
                     ">=" => version >= bound,
-                    ">" => version > bound,
-                    "<=" => version <= bound,
+                    ">" => version > bound && !same_prefix,
+                    "<=" => version <= bound || same_prefix,
                     "<" => version < bound,
                     "^" => {
                         version >= bound
                             && version.0 == bound.0
-                            && (bound.0 != 0 || version.1 == bound.1)
-                            && (bound.0 != 0 || bound.1 != 0 || version.2 == bound.2)
+                            && (bound.0 != 0 || precision == 1 || version.1 == bound.1)
+                            && (bound.0 != 0
+                                || bound.1 != 0
+                                || precision < 3
+                                || version.2 == bound.2)
                     }
                     "~" => {
                         version >= bound
                             && version.0 == bound.0
-                            && (!raw.contains('.') || version.1 == bound.1)
+                            && (precision == 1 || version.1 == bound.1)
                     }
-                    "" | "=" => match raw.matches('.').count() {
-                        0 => version.0 == bound.0,
-                        1 => version.0 == bound.0 && version.1 == bound.1,
-                        _ => version == bound,
-                    },
+                    "" | "=" => same_prefix,
                     _ => false,
                 }
             })
     })
+}
+
+fn node_bound(part: &str) -> Option<(&str, ToolVersion, usize)> {
+    let raw = part.trim_start_matches(['<', '>', '=', '^', '~']);
+    let op = &part[..part.len() - raw.len()];
+    let raw = raw.strip_prefix('v').unwrap_or(raw);
+    if !matches!(op, "" | "=" | ">" | ">=" | "<" | "<=" | "^" | "~") {
+        return None;
+    }
+    let mut numbers = [0; 3];
+    let mut precision = 0;
+    let mut wildcard = false;
+    for (index, component) in raw.split('.').enumerate() {
+        if index >= 3 {
+            return None;
+        }
+        if matches!(component, "*" | "x" | "X") {
+            wildcard = true;
+        } else {
+            if wildcard
+                || component.is_empty()
+                || !component.bytes().all(|byte| byte.is_ascii_digit())
+            {
+                return None;
+            }
+            numbers[index] = component.parse().ok()?;
+            precision += 1;
+        }
+    }
+    if precision == 0 && !matches!(op, "" | "=") {
+        return None;
+    }
+    Some((op, (numbers[0], numbers[1], numbers[2]), precision))
 }
 
 #[cfg(test)]
@@ -2716,6 +2841,32 @@ mod tests {
         assert!(!python_spec_matches(">=3.13,<3.15,!=3.14.4", (3, 14, 4)));
         assert!(!python_spec_matches(">=3.13,<3.15", (3, 15, 0)));
         assert!(python_clauses("not-a-version").is_none());
+    }
+
+    #[test]
+    fn strict_tool_versions_and_python_version_shapes() {
+        assert!(version_tuple("14.44.35207.1").is_some());
+        assert!(version_tuple("2.56.0.windows.4").is_some());
+        assert!(version_tuple("1.2.3.4.5").is_none());
+        assert!(version_tuple("1.2.3.").is_none());
+        assert!(python_clauses(">=3.13,<3.15.0.1").is_none());
+    }
+
+    #[test]
+    fn npm_engines_apply_per_tool_and_respect_partial_boundaries() -> Result<()> {
+        let scratch = tempfile::tempdir()?;
+        fs::write(
+            scratch.path().join("package.json"),
+            r#"{"engines":{"node":">22 <25","npm":"10.x || >=11.2"}} "#,
+        )?;
+        let registry = Registry::open(Root::at(&scratch.path().join("state"))?)?;
+        let (requirements, _) = registry.requirements(scratch.path())?;
+        assert!(!requirements["node"].accepts("22.9.1"));
+        assert!(requirements["node"].accepts("23.0.0"));
+        assert!(requirements["npm"].accepts("10.9.1"));
+        assert!(!requirements["npm"].accepts("11.1.9"));
+        assert!(!requirements["npm"].accepts("11.2.0-rc.1"));
+        Ok(())
     }
 
     #[test]

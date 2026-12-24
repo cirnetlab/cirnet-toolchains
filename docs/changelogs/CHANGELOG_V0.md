@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Enforce companion tool constraints, dependency readiness, reviewed artifact provenance and final verification identities.
+- Report journal write failures as interruptions, preserve recovery records and bound Automatic Setup waits.
+
 - Separate the default Windows development store from client state and retain older verified installations.
 - Resolve supported nested manifests and npm testing tools through the same workspace, build and verification path.
 - Report partial workspace readiness and verified tool paths, including durable outcomes by reviewed fingerprint.

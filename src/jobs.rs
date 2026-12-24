@@ -181,6 +181,7 @@ struct State {
     jobs: BTreeMap<u64, Job>,
     active: Option<(u64, Arc<AtomicBool>)>,
     stop: bool,
+    journal_error: Option<String>,
 }
 
 pub(crate) struct Manager {
@@ -195,12 +196,18 @@ impl Manager {
         let _provider = crate::linux_worker::recovery_lock(&root)?;
         let dir = root.path().join("jobs");
         fs::create_dir_all(&dir)?;
+        ensure!(dir.canonicalize()? == dir, "Job journal must not redirect");
         let mut jobs = BTreeMap::new();
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
             if entry.path().extension().is_none_or(|ext| ext != "json") {
                 continue;
             }
+            ensure!(
+                entry.file_type()?.is_file(),
+                "Job journal entry must be a regular file: {}",
+                entry.path().display()
+            );
             let Some(mut job) = read_json::<Job>(&entry.path())? else {
                 continue;
             };
@@ -230,6 +237,7 @@ impl Manager {
                 jobs,
                 active: None,
                 stop: false,
+                journal_error: None,
             }),
         }))
     }
@@ -253,7 +261,7 @@ impl Manager {
                         "client_matches_service": true,
                         "managed_path": registry.as_ref().ok().map(Registry::managed_path),
                         "development_path": registry.as_ref().ok().map(|r| r.stores()[1]), "testing_path": registry.as_ref().ok().map(|r| r.stores()[2]),
-                        "storage_error": registry.err().map(|error| format!("{error:#}")),
+                        "storage_error": registry.err().map(|error| format!("{error:#}")), "journal_error": state.journal_error,
                         "active_jobs": state.jobs.values().filter(|j| j.phase.active()).count(), "stopping": state.stop}))
             }
             Action::Stop {} => {
@@ -357,7 +365,9 @@ impl Manager {
                 let state = self.state.lock().unwrap();
                 let job = state.jobs.get(&id).context("Unknown job ID")?;
                 let mut value = job.report()?;
-                if matches!(job.phase, Phase::Succeeded | Phase::Blocked) {
+                if matches!(job.phase, Phase::Succeeded | Phase::Blocked)
+                    && job.environment_fingerprint.is_some()
+                {
                     value["environment_lock"] = json!(
                         self.root
                             .path()
@@ -382,6 +392,7 @@ impl Manager {
             }
             Action::Cancel { id } => {
                 let mut state = self.state.lock().unwrap();
+                state.check_journal()?;
                 let mut job = state.jobs.get(&id).cloned().context("Unknown job ID")?;
                 match job.phase {
                     Phase::Queued => job.phase = Phase::Cancelled,
@@ -389,11 +400,14 @@ impl Manager {
                     Phase::Cancelling | Phase::Cancelled => return job.report(),
                     _ => anyhow::bail!("Job has already completed"),
                 }
-                self.replace(&mut state, &mut job)?;
                 if let Some((active, stop)) = &state.active
                     && *active == id
                 {
                     stop.store(true, Ordering::Release);
+                }
+                if let Err(error) = self.replace(&mut state, &mut job) {
+                    state.interrupt_jobs(&error);
+                    return Err(error.context("Cannot record cancellation in the job journal"));
                 }
                 job.report()
             }
@@ -437,6 +451,7 @@ impl Manager {
     ) -> Result<Value> {
         if development.is_some() || testing.is_some() || managed.is_some() || existing.is_some() {
             let state = self.state.lock().unwrap();
+            state.check_journal()?;
             ensure!(
                 !state.stop
                     && state.active.is_none()
@@ -553,6 +568,7 @@ impl Manager {
         }
         let computed = provision::preview(&self.registry()?, &profile, operation, offline);
         let mut state = self.state.lock().unwrap();
+        state.check_journal()?;
         if let Some(job) = matching(&state) {
             return Ok(json!(job));
         }
@@ -621,6 +637,7 @@ impl Manager {
         }
         let mut state = self.state.lock().unwrap();
         let summary = workspace_counts(&report);
+        state.check_journal()?;
         ensure!(!state.stop, "Service is stopping");
         ensure!(
             state.jobs.values().filter(|job| job.phase.active()).count() + plans.len() <= 512,
@@ -751,14 +768,12 @@ impl Manager {
 
     fn replace(&self, state: &mut State, job: &mut Job) -> Result<()> {
         job.updated_at_ms = now();
-        write_json(
-            &self
-                .root
-                .path()
-                .join("jobs")
-                .join(format!("{}.json", job.id)),
-            job,
-        )?;
+        let journal = self.root.path().join("jobs");
+        ensure!(
+            journal.canonicalize()? == journal,
+            "Job journal must not redirect"
+        );
+        write_json(&journal.join(format!("{}.json", job.id)), job)?;
         state.jobs.insert(job.id, job.clone());
         Ok(())
     }
@@ -771,7 +786,7 @@ impl Manager {
         loop {
             let (mut job, stop) = {
                 let mut state = self.state.lock().unwrap();
-                if state.active.is_some() {
+                if state.stop || state.journal_error.is_some() || state.active.is_some() {
                     return;
                 }
                 let Some(mut job) = state
@@ -784,7 +799,7 @@ impl Manager {
                 };
                 job.phase = Phase::Running;
                 if let Err(error) = self.replace(&mut state, &mut job) {
-                    eprintln!("Cannot start job {}: {error:#}", job.id);
+                    state.interrupt_jobs(&error);
                     return;
                 }
                 let stop = Arc::new(AtomicBool::new(false));
@@ -793,6 +808,10 @@ impl Manager {
             };
             let result = self.run(&job, &stop);
             let mut state = self.state.lock().unwrap();
+            if state.journal_error.is_some() {
+                state.active = None;
+                return;
+            }
             job = state.jobs[&job.id].clone();
             let result = result.and_then(|(environment, pending)| {
                 provision::checkpoint(&stop)?;
@@ -834,8 +853,7 @@ impl Manager {
                 }
             }
             if let Err(error) = self.replace(&mut state, &mut job) {
-                eprintln!("Cannot record job {}: {error:#}", job.id);
-                state.stop = true;
+                state.interrupt_jobs(&error);
             }
             state.active = None;
             if state.stop {
@@ -893,9 +911,39 @@ impl Manager {
                 let mut latest = state.jobs[&job.id].clone();
                 latest.completed_steps = completed;
                 latest.total_steps = total;
-                self.replace(&mut state, &mut latest)
+                state.check_journal()?;
+                if let Err(error) = self.replace(&mut state, &mut latest) {
+                    state.interrupt_jobs(&error);
+                    return Err(error.context("Cannot record progress in the job journal"));
+                }
+                Ok(())
             },
         )
+    }
+}
+
+impl State {
+    fn check_journal(&self) -> Result<()> {
+        if let Some(error) = &self.journal_error {
+            anyhow::bail!("{error}");
+        }
+        Ok(())
+    }
+
+    fn interrupt_jobs(&mut self, error: &anyhow::Error) {
+        let detail = format!(
+            "Cannot update the job journal: {error:#}. Restore access and restart Toolchains before recovering jobs."
+        );
+        eprintln!("{detail}");
+        self.journal_error = Some(detail.clone());
+        if let Some((_, stop)) = &self.active {
+            stop.store(true, Ordering::Release);
+        }
+        for job in self.jobs.values_mut().filter(|job| job.phase.active()) {
+            job.phase = Phase::Interrupted;
+            job.updated_at_ms = now();
+            job.error = Some(detail.clone());
+        }
     }
 }
 
@@ -979,6 +1027,7 @@ fn workspace_report(
                     Ok(plan) => {
                         if plan.environment.repository_id.as_deref() != Some(&id) {
                             entry["error"] = "Repository identity changed during discovery".into();
+                            entry["status"] = "failed".into();
                             return entry;
                         }
                         entry["ready"] = plan.environment.missing.is_empty().into();
@@ -1027,9 +1076,12 @@ fn workspace_report(
                         entry["preview"] = json!(plan);
                         plans.push((profile, plan));
                     }
-                    Err(error) if repositories.is_empty() && error.is::<NoToolRequirements>() => {
+                    Err(error) if error.is::<NoToolRequirements>() => {
                         entry["status"] = "unconfigured".into();
                         entry["unconfigured"] = format!("{error:#}").into();
+                        if !repositories.is_empty() {
+                            entry["error"] = entry["unconfigured"].clone();
+                        }
                     }
                     Err(error) => {
                         if error.is::<UnsupportedRequirements>() {
@@ -1091,7 +1143,7 @@ fn workspace_counts(report: &Value) -> Value {
         "ready_repositories": repositories.iter().filter(|entry| entry["ready"] == true).count(),
         "blocked_repositories": repositories.iter().filter(|entry| entry["status"] == "blocked").count(),
         "pending_repositories": repositories.iter().filter(|entry| entry["status"] == "pending").count(),
-        "failed_repositories": repositories.iter().filter(|entry| entry["error"].is_string() && entry["unsupported"] != true).count(),
+        "failed_repositories": repositories.iter().filter(|entry| entry["status"] == "failed").count(),
         "planned_repositories": repositories.iter().filter(|entry| entry.get("preview").is_some()).count(),
         "no_tools_repositories": repositories.iter().filter(|entry| entry["preview"]["steps"].as_array().is_some_and(Vec::is_empty)).count(),
         "unsupported_repositories": repositories.iter().filter(|entry| entry["unsupported"] == true).count(),
@@ -1209,6 +1261,50 @@ fn now() -> u64 {
 mod workspace_tests {
     use super::*;
     use crate::protocol::Reply;
+
+    #[test]
+    fn queued_job_journal_write_failure_is_terminal_in_memory() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = Root::at(fixture.path())?;
+        let manager = Manager::open(root.clone())?;
+        let repo = root.path().join("project");
+        fs::create_dir(&repo)?;
+        fs::write(
+            repo.join("cirnet-toolchain.json"),
+            r#"{"schema":1,"tools":{}}"#,
+        )?;
+        let profile = Profile {
+            repository: repo,
+            revision: None,
+            verification: false,
+            additional_tools: vec![],
+        };
+        let plan = provision::preview(&manager.registry()?, &profile, Operation::Setup, true)?;
+        let job = manager.enqueue(
+            &mut manager.state.lock().unwrap(),
+            profile,
+            &plan,
+            false,
+            None,
+        )?;
+        let journal = root.path().join("jobs/1.json");
+        let backup = root.path().join("jobs/1.saved");
+        fs::rename(&journal, &backup)?;
+        fs::create_dir(&journal)?;
+        manager.drain();
+        let status = manager.dispatch(Action::Job { id: job.id })?;
+        assert_eq!(status["phase"], "interrupted");
+        assert!(status["error"].as_str().unwrap().contains("journal"));
+        assert!(manager.idle());
+        fs::remove_dir(&journal)?;
+        fs::rename(backup, journal)?;
+        let recovered = Manager::open(root)?;
+        assert_eq!(
+            recovered.dispatch(Action::Job { id: job.id })?["phase"],
+            "interrupted"
+        );
+        Ok(())
+    }
 
     #[test]
     fn large_preview_pages_fit_the_pipe_and_preserve_details() -> Result<()> {

@@ -238,7 +238,10 @@ impl Package {
     ) -> bool {
         self.matches_version(&tool.tool, &tool.version)
             && match &self.provider {
-                Provider::PortableZip { artifact, .. } | Provider::OfficialTar { artifact, .. } => {
+                Provider::PortableZip { artifact, .. }
+                | Provider::OfficialTar { artifact, .. }
+                | Provider::GitSource { artifact }
+                | Provider::QtOnline { artifact, .. } => {
                     tool.package_sha256.as_ref() == Some(&artifact.sha256)
                 }
                 Provider::NpmLock => {
@@ -246,6 +249,23 @@ impl Package {
                 }
                 _ => true,
             }
+    }
+
+    pub(crate) fn receipt_artifact(
+        &self,
+        tool: &str,
+        version: &str,
+    ) -> Option<(&'static str, &str)> {
+        if !self.matches_version(tool, version) {
+            return None;
+        }
+        match &self.provider {
+            Provider::PortableZip { artifact, .. } => Some(("portable_zip", &artifact.sha256)),
+            Provider::OfficialTar { artifact, .. } => Some(("official_tar", &artifact.sha256)),
+            Provider::GitSource { artifact } => Some(("git_source", &artifact.sha256)),
+            Provider::QtOnline { artifact, .. } => Some(("qt_online", &artifact.sha256)),
+            _ => None,
+        }
     }
 
     fn requires_approval(&self) -> bool {
@@ -272,7 +292,7 @@ fn validate_executable(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn valid_digest(value: &str) -> bool {
+pub(crate) fn valid_digest(value: &str) -> bool {
     value.len() == 64
         && value
             .bytes()
@@ -354,17 +374,19 @@ pub(crate) fn preview(
             .into_iter()
             .flatten()
             .filter(|package| requirement.accepts(&package.version))
-            .max_by_key(|package| version_tuple(&package.version))
+            .max_by_key(|package| crate::registry::version_order(&package.version))
             .cloned()
             .or_else(|| rust_package(&tool, &requirement, &environment, &steps));
         if package.is_none()
             && Registry::web_package(&tool).is_some()
-            && let Some(version) = registry.web_version(
-                &environment.repository,
-                environment.revision.as_deref(),
-                &tool,
-                &environment.inputs,
-            )?
+            && let Some(version) = registry
+                .web_version(
+                    &environment.repository,
+                    environment.revision.as_deref(),
+                    &tool,
+                    &environment.inputs,
+                )?
+                .filter(|version| requirement.accepts(version))
         {
             package = Some(Package {
                 version,
@@ -410,7 +432,8 @@ pub(crate) fn preview(
             }
             (Some(identity), Some(package))
                 if operation == Operation::Update
-                    && version_tuple(&package.version) > version_tuple(&identity.version) =>
+                    && crate::registry::version_order(&package.version)
+                        > crate::registry::version_order(&identity.version) =>
             {
                 ("install", Some(package))
             }
@@ -666,6 +689,12 @@ pub(crate) fn execute(
         plan.environment.inputs == resolved.inputs,
         "Repository inputs changed during provisioning"
     );
+    if plan.operation == Operation::Verify {
+        ensure!(
+            plan.environment.fingerprint == resolved.fingerprint,
+            "Verified environment changed after review. Review a fresh preview."
+        );
+    }
     for tool in resolved.missing.keys() {
         ensure!(
             pending.contains_key(tool),
@@ -677,14 +706,19 @@ pub(crate) fn execute(
             && !pending.contains_key(&step.tool)
         {
             ensure!(
-                resolved.tools.iter().any(|tool| tool.tool == step.tool
-                    && (matches!(
-                        package.provider,
-                        Provider::Rustup {
-                            component: Some(_),
-                            ..
-                        }
-                    ) || package.matches_version(&step.tool, &tool.version))),
+                resolved.tools.iter().any(|tool| {
+                    tool.tool == step.tool
+                        && (matches!(
+                            package.provider,
+                            Provider::Rustup {
+                                component: Some(_),
+                                ..
+                            }
+                        ) || package.matches_workspace_identity(
+                            tool,
+                            Registry::web_lock(&resolved.inputs, &step.tool),
+                        ))
+                }),
                 "Provider did not make the selected {} {} visible",
                 step.tool,
                 package.version
@@ -1513,6 +1547,7 @@ fn cache(
     if previous != managed
         && fs::symlink_metadata(&former)
             .is_ok_and(|metadata| metadata.is_file() && metadata.len() <= MAX_DOWNLOAD)
+        && former.canonicalize().is_ok_and(|path| path == former)
         && file_digest(&former)? == artifact.sha256
     {
         writeln!(log, "legacy cache hit {}", artifact.sha256)?;

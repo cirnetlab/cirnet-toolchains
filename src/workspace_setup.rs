@@ -4,7 +4,7 @@ use std::{
     io::{self, IsTerminal, Write},
     path::{Path, PathBuf},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -81,8 +81,13 @@ fn confirm(question: &str) -> Result<bool> {
 }
 
 fn wait_for_job(root: &Root, id: u64) -> Result<Value> {
+    let deadline = Instant::now() + Duration::from_secs(45 * 60);
     let mut last_phase = String::new();
     loop {
+        ensure!(
+            Instant::now() < deadline,
+            "Stopped waiting for job {id}. Use cnl tools job {id} to inspect or cancel it."
+        );
         let detail = checked(crate::call(root, &Request::new(Action::Job { id }), true)?)?;
         let phase = detail["phase"]
             .as_str()
