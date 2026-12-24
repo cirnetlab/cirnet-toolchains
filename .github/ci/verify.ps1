@@ -1,6 +1,7 @@
 #requires -Version 7.4
 param(
-    [Parameter(Mandatory)][ValidateSet('Host','Fetch','Checks','Build','Smoke')][string]$Stage
+    [Parameter(Mandatory)][ValidateSet('Host','Fetch','Checks','Build','Smoke')][string]$Stage,
+    [switch]$StandardUser
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -17,6 +18,16 @@ function Invoke-Logged([string]$Name, [string]$Program, [string[]]$Arguments) {
 
 function Require([bool]$Condition, [string]$Message) {
     if (!$Condition) { throw $Message }
+}
+
+if ($IsWindows -and $Stage -in 'Checks','Smoke') {
+    $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+    if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        Require (!$StandardUser) 'Windows verification re-entered with an administrative token.'
+        & "$PSScriptRoot/windows-standard-user.ps1" -Stage $Stage -Logs $logs
+        return
+    }
+    'administrator=false' | Set-Content (Join-Path $logs "windows-$Stage-token.log")
 }
 
 if ($Stage -eq 'Host') {

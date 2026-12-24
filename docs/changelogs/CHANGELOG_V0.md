@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- Run hosted Windows verification with a standard user token, and include worker output when a supervision regression fails.
+
 - Add native Windows x64 and Ubuntu 26.04 LTS x64 GitHub Actions gates, pinned CLI and Testing smoke tests, and checksummed release candidates with verification evidence.
 
 - Allow the Linux bootstrap to run on Ubuntu 26.04 LTS x64 alongside Ubuntu 24.04 LTS x64.

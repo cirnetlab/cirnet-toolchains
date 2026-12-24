@@ -2455,9 +2455,17 @@ mod tests {
                     }
                     Ok(result)
                 })?;
-                match expected_error {
-                    Some(expected) => assert_eq!(result.unwrap_err().to_string(), expected),
-                    None => result?,
+                let observed_error = result.err().map(|error| error.to_string());
+                if observed_error.as_deref() != expected_error {
+                    use std::io::Seek;
+
+                    log.rewind()?;
+                    let mut output = Vec::new();
+                    log.read_to_end(&mut output)?;
+                    bail!(
+                        "{role}: expected {expected_error:?}, got {observed_error:?}\nWorker output:\n{}",
+                        String::from_utf8_lossy(&output)
+                    );
                 }
                 assert!(start.elapsed() < duration + Duration::from_secs(3));
                 for name in ["provider.pid", "descendant.pid"] {
