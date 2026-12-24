@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- Isolate the restricted Windows CI process on a private desktop and verify its token, Cargo environment and exit code before fetching dependencies.
+
 - Run hosted Windows verification with a standard user token, and include worker output when a supervision regression fails.
 
 - Add native Windows x64 and Ubuntu 26.04 LTS x64 GitHub Actions gates, pinned CLI and Testing smoke tests, and checksummed release candidates with verification evidence.
