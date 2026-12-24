@@ -435,6 +435,9 @@ impl Receipt {
                 .into_iter()
                 .all(|value| crate::provision::valid_digest(value))
                     && review.digest().ok().as_ref() == self.package_sha256.as_ref()
+                    && packages
+                        .iter()
+                        .any(|package| package.matches_cargo_receipt(self, review))
             });
         }
         let Some(hash) = self
@@ -2874,9 +2877,17 @@ mod tests {
         };
         receipt.package_sha256 = Some(proof.digest()?);
         receipt.source_review = Some(proof);
-        assert!(receipt.valid_provenance(&[]));
+        let package = |pin: &str| -> Result<crate::provision::Package> {
+            Ok(serde_json::from_value(serde_json::json!({
+                "version":"99.0.0",
+                "source":{"provider":"cargo_source","source":std::env::current_dir()?,
+                    "lock_sha256":pin,"executable":"bin/audit.exe"}
+            }))?)
+        };
+        assert!(receipt.valid_provenance(&[package(&"b".repeat(64))?]));
+        assert!(!receipt.valid_provenance(&[package(&"c".repeat(64))?]));
         receipt.source_review.as_mut().unwrap().lock_sha256 = "d".repeat(64);
-        assert!(!receipt.valid_provenance(&[]));
+        assert!(!receipt.valid_provenance(&[package(&"d".repeat(64))?]));
         Ok(())
     }
 

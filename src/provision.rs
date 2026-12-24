@@ -295,6 +295,24 @@ impl Package {
         }
     }
 
+    pub(crate) fn matches_cargo_receipt(
+        &self,
+        receipt: &Receipt,
+        review: &CargoSourceReview,
+    ) -> bool {
+        let Provider::CargoSource {
+            lock_sha256,
+            executable,
+            ..
+        } = &self.provider
+        else {
+            return false;
+        };
+        self.matches_version(&receipt.tool, &receipt.version)
+            && executable == &receipt.executable
+            && lock_sha256 == &review.lock_sha256
+    }
+
     fn requires_approval(&self) -> bool {
         matches!(
             self.provider,
@@ -394,9 +412,10 @@ pub(crate) fn preview(
             .tools
             .iter()
             .find(|identity| identity.tool == tool);
-        let llvm_requirements = ["clang-tidy", "llvm-cov"]
-            .into_iter()
-            .filter_map(|id| requirements.get(id));
+        let incomplete_llvm = tool == "clang"
+            && ["clang-tidy", "llvm-cov"]
+                .iter()
+                .any(|id| environment.missing.contains_key(*id));
         let mut package = registry
             .config
             .packages
@@ -406,9 +425,11 @@ pub(crate) fn preview(
             .filter(|package| requirement.accepts(&package.version))
             .filter(|package| {
                 tool != "clang"
-                    || llvm_requirements
-                        .clone()
-                        .all(|req| req.accepts(&package.version))
+                    || compatible_llvm_package(
+                        &package.version,
+                        installed.map(|tool| tool.version.as_str()),
+                        &requirements,
+                    )
             })
             .max_by(|left, right| {
                 crate::registry::version_order(&left.version)
@@ -471,6 +492,16 @@ pub(crate) fn preview(
             {
                 ("offline", Some(package))
             }
+            (Some(_), Some(package))
+                if incomplete_llvm
+                    && matches!(
+                        operation,
+                        Operation::Setup | Operation::Repair | Operation::Update
+                    )
+                    && !matches!(package.provider, Provider::Manual { .. }) =>
+            {
+                ("repair", Some(package))
+            }
             (Some(identity), Some(package))
                 if operation == Operation::Update
                     && crate::registry::version_order(&package.version)
@@ -481,12 +512,8 @@ pub(crate) fn preview(
             (Some(identity), Some(package))
                 if matches!(operation, Operation::Repair | Operation::Setup)
                     && ((tool == "node" && environment.missing.contains_key("npm"))
-                        || (tool == "python" && environment.missing.contains_key("pip"))
-                        || (tool == "clang"
-                            && ["clang-tidy", "llvm-cov"]
-                                .iter()
-                                .any(|id| environment.missing.contains_key(*id))))
-                    && (tool == "clang" || package.matches_version(&tool, &identity.version)) =>
+                        || (tool == "python" && environment.missing.contains_key("pip")))
+                    && package.matches_version(&tool, &identity.version) =>
             {
                 ("repair", Some(package))
             }
@@ -524,7 +551,7 @@ pub(crate) fn preview(
             disposition = "blocked";
             package = None;
         }
-        let owner_action = match (
+        let mut owner_action = match (
             disposition,
             package.as_ref().map(|package| &package.provider),
         ) {
@@ -538,15 +565,24 @@ pub(crate) fn preview(
         if matches!(disposition, "manual" | "offline") {
             package = None;
         }
-        if let Some(package) = &mut package
+        if let Some(selected) = &mut package
             && let Provider::CargoSource {
                 source,
                 lock_sha256,
                 ..
-            } = &package.provider
+            } = &selected.provider
         {
-            let (_, review) = review_cargo_source(registry, source, lock_sha256)?;
-            package.source_review = Some(review);
+            if let Some(parent) = planned_rust_change(&steps) {
+                // Approval cannot cover executable hashes that are not known yet.
+                owner_action = Some(format!(
+                    "After {parent} is provisioned, review a fresh preview for {tool} and explicitly approve its source build."
+                ));
+                disposition = "manual";
+                package = None;
+            } else {
+                let (_, review) = review_cargo_source(registry, source, lock_sha256)?;
+                selected.source_review = Some(review);
+            }
         }
         let requires_approval = package.as_ref().is_some_and(Package::requires_approval);
         steps.push(Step {
@@ -573,6 +609,30 @@ pub(crate) fn preview(
         steps,
         fingerprint,
     })
+}
+
+fn compatible_llvm_package(
+    version: &str,
+    installed: Option<&str>,
+    requirements: &std::collections::BTreeMap<String, Requirement>,
+) -> bool {
+    use crate::registry::version_order;
+    installed.is_none_or(|current| version_order(version) >= version_order(current))
+        && ["clang-tidy", "llvm-cov"].iter().all(|tool| {
+            requirements
+                .get(*tool)
+                .is_none_or(|req| req.accepts(version))
+        })
+}
+
+fn planned_rust_change(steps: &[Step]) -> Option<&str> {
+    steps
+        .iter()
+        .find(|step| {
+            matches!(step.tool.as_str(), "rustc" | "cargo" | "rustup")
+                && matches!(step.disposition, "install" | "repair")
+        })
+        .map(|step| step.tool.as_str())
 }
 
 fn rust_package(
@@ -2126,6 +2186,75 @@ use crate::linux_worker::run;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cargo_source_waits_for_the_planned_rust_toolchain_before_approval() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let repo = root.path().join("repo");
+        fs::create_dir(&repo)?;
+        fs::write(
+            repo.join("cirnet-toolchain.json"),
+            r#"{"schema":1,"tools":{"rustc":{"exact":"99.0.0"},"cargo-audit":{}}}"#,
+        )?;
+        let mut registry = Registry::open(Root::at(&root.path().join("state"))?)?;
+        // No usable build environment exists yet. Even a source directory that
+        // is not staged until the second review must not abort Rust provisioning.
+        let source = root.path().join("later");
+        let package: Package = serde_json::from_value(serde_json::json!({
+            "version":"99.0.0","source":{"provider":"cargo_source","source":source,
+                "lock_sha256":"a".repeat(64),"executable":"bin/audit.exe"}
+        }))?;
+        registry
+            .config
+            .packages
+            .insert("cargo-audit".into(), vec![package]);
+        let profile = Profile {
+            repository: repo,
+            revision: None,
+            verification: false,
+            additional_tools: vec![],
+        };
+        let plan = preview(&registry, &profile, Operation::Setup, false)?;
+        let rust = plan.steps.iter().find(|s| s.tool == "rustc").unwrap();
+        assert_eq!(rust.disposition, "install");
+        assert!(rust.package.is_some());
+        let source = plan.steps.iter().find(|s| s.tool == "cargo-audit").unwrap();
+        assert_eq!(source.disposition, "manual");
+        assert!(
+            source
+                .owner_action
+                .as_ref()
+                .unwrap()
+                .contains("cargo-audit")
+        );
+        assert!(source.package.is_none() && !source.requires_approval);
+        let verification = preview(&registry, &profile, Operation::Verify, true)?;
+        assert!(verification.steps.iter().all(|s| s.package.is_none()));
+        Ok(())
+    }
+
+    #[test]
+    fn llvm_repair_checks_companions_and_never_downgrades() {
+        let mut requirements = std::collections::BTreeMap::new();
+        let mut tidy = Requirement::default();
+        tidy.minimum = Some("22.1.8".into());
+        requirements.insert("clang-tidy".to_owned(), tidy);
+        assert!(compatible_llvm_package(
+            "22.1.8",
+            Some("22.1.8"),
+            &requirements
+        ));
+        assert!(!compatible_llvm_package(
+            "22.1.8",
+            Some("22.1.8.1"),
+            &requirements
+        ));
+        assert!(!compatible_llvm_package(
+            "22.1.7",
+            Some("22.1.6"),
+            &requirements
+        ));
+    }
 
     #[test]
     fn reviewed_identity_cannot_be_replaced_during_setup_repair_or_update() -> Result<()> {
