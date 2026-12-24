@@ -67,7 +67,7 @@ Clippy và các thành phần LLVM của Rust do Rustup quản lý cùng toolcha
 - Ubuntu: client, trạng thái và kho phát triển dưới `${XDG_DATA_HOME:-$HOME/.local/share}/cirnetlab/toolchains/linux-x64`.
 - Kho kiểm thử: thư mục `tools-environment` được chọn; công cụ nằm dưới `.cirnet-toolchains` (Linux có thư mục nền tảng `linux-x64`).
 
-Toolchains ưu tiên đường dẫn chỉ định, cấu hình đã lưu, vị trí liền kề và lựa chọn của người dùng. Nếu cần chỉ định lại kho khi đổi máy hoặc di chuyển ổ đĩa, chạy:
+Toolchains ưu tiên đường dẫn chỉ định, cấu hình đã lưu, vị trí liền kề và lựa chọn của người dùng. Nếu cần chỉ định lại `tools-environment` khi đổi máy hoặc di chuyển ổ đĩa, chạy:
 
 **Windows — ví dụ workspace trên ổ E**
 
@@ -80,8 +80,6 @@ Toolchains ưu tiên đường dẫn chỉ định, cấu hình đã lưu, vị 
 ```bash
 bash ./setup.sh --auto --workspace-root "$HOME/CIRNETLAB/REPO" --testing-root "$HOME/CIRNETLAB/tools-environment"
 ```
-
-Thay đường dẫn ví dụ bằng vị trí thực tế. Giữ lại kho cũ để tái sử dụng các gói và receipt còn hợp lệ. Không trộn công cụ Windows và Linux.
 
 ## 4. Quản lý bằng CIRNET CLI
 
@@ -125,22 +123,6 @@ cnl tools exec --repository <checkout> -- cargo --version
 
 Các lệnh build và verify tương thích của CIRNET CLI hỗ trợ tùy chọn `--managed-tools`. Toolchains cung cấp môi trường; repository sở hữu quy trình build và kiểm thử. Không cần thêm tất cả công cụ vào PATH toàn cục.
 
-## 5. Bổ sung nhu cầu công cụ cho repository
-
-Toolchains đọc metadata dự án được hỗ trợ, chẳng hạn Cargo, Go, Node/npm và CMake. Khi cần yêu cầu bổ sung, tạo `cirnet-toolchain.json` tại thư mục gốc của repository:
-
-```json
-{
-  "schema": 1,
-  "tools": {
-    "cmake": { "minimum": "3.30" },
-    "git": {}
-  }
-}
-```
-
-Có thể khai báo phiên bản `exact` hoặc `minimum`. Công cụ phải tồn tại trong danh mục và có provider tương thích với nền tảng. Nếu chưa được hỗ trợ, cần bổ sung catalog/provider của Toolchains; không tự suy đoán nguồn tải.
-
 ## 6. Kiểm tra, sửa chữa và sử dụng ngoại tuyến
 
 Sau khi đã khởi tạo client tương thích và có Git, có thể xem trước nhu cầu ngoại tuyến mà không thay đổi kho:
@@ -161,7 +143,5 @@ cnl tools repair --repository <checkout> --preview-id <fingerprint>
 Với tác vụ gián đoạn, xem lại nhật ký, tạo preview mới cho thao tác ban đầu với cùng tùy chọn, rồi chạy `cnl tools recover <id> --preview-id <fingerprint>`. Không sử dụng fingerprint cũ sau khi thay đổi cấu hình hay kho lưu trữ.
 
 Nếu tác vụ báo `blocked`, kiểm tra điều kiện còn thiếu. Với installer hoặc giấy phép cần phê duyệt (ví dụ Qt), chỉ gửi kế hoạch đã xem xét với `--allow-installer` khi đã chấp thuận điều khoản và điều kiện cài đặt. Không bỏ qua kiểm tra tính toàn vẹn của gói.
-
-Thông tin về bootstrap bằng client dựng sẵn, cấu hình nâng cao, protocol và các giới hạn nền tảng: [English guide](docs/en/index.md) · [Hướng dẫn tiếng Việt](docs/vi/index.md).
 
 [English guide](docs/en/index.md) · [Hướng dẫn tiếng Việt](docs/vi/index.md) · [Changelog](CHANGELOG.md) · [Licensing](LICENSING.md)
