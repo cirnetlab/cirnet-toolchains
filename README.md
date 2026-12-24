@@ -146,3 +146,5 @@ Với tác vụ gián đoạn, xem lại nhật ký, tạo preview mới cho tha
 Nếu tác vụ báo `blocked`, kiểm tra điều kiện còn thiếu. Với installer hoặc giấy phép cần phê duyệt (ví dụ Qt), chỉ gửi kế hoạch đã xem xét với `--allow-installer` khi đã chấp thuận điều khoản và điều kiện cài đặt. Không bỏ qua kiểm tra tính toàn vẹn của gói.
 
 [English guide](docs/en/index.md) · [Hướng dẫn tiếng Việt](docs/vi/index.md) · [Changelog](CHANGELOG.md) · [Licensing](LICENSING.md)
+
+[CI native và gói phát hành](docs/vi/index.md#ci-native-và-gói-phát-hành) · [Native CI and release artifacts](docs/en/index.md#native-ci-and-release-artifacts)

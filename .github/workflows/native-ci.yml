@@ -1,0 +1,160 @@
+name: Native CI and release artifacts
+
+on:
+  pull_request:
+    branches: [master]
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: pwsh
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_TERM_COLOR: never
+  CIRNET_TOOLCHAINS_BUILD_REVISION: ${{ github.sha }}
+  CLI_REVISION: 608fbba9d5e4fffe68ec024237cbfaf9033f8857
+  TESTING_REVISION: 6fd7ef1fc5bde51420fe8ab62e177f24dfb290e2
+
+jobs:
+  native:
+    name: Native ${{ matrix.target }}
+    runs-on: ${{ matrix.image }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: windows-2025
+            target: x86_64-pc-windows-msvc
+          - image: ubuntu-26.04
+            target: x86_64-unknown-linux-gnu
+    env:
+      CI_TARGET: ${{ matrix.target }}
+      CI_IMAGE: ${{ matrix.image }}
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target
+    steps:
+      - name: Check out Toolchains
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate native host and pinned Rust
+        id: host
+        run: ./.github/ci/verify.ps1 Host
+
+      - name: Check out pinned CLI
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: cirnetlab/cirnet-cli
+          ref: ${{ env.CLI_REVISION }}
+          path: target/consumers/cli
+          persist-credentials: false
+
+      - name: Check out pinned Testing
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: cirnetlab/cirnet-testing
+          ref: ${{ env.TESTING_REVISION }}
+          path: target/consumers/testing
+          persist-credentials: false
+
+      - name: Restore Cargo caches
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+            target/release
+          key: native-v1-${{ matrix.target }}-${{ steps.host.outputs.identity }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'target/consumers/cli/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: |
+            native-v1-${{ matrix.target }}-${{ steps.host.outputs.identity }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', 'target/consumers/cli/Cargo.lock') }}-
+
+      - name: Fetch locked Cargo dependencies
+        id: fetch
+        run: ./.github/ci/verify.ps1 Fetch
+
+      - name: Formatting, Clippy and regression suite
+        id: checks
+        run: ./.github/ci/verify.ps1 Checks
+
+      - name: Build locked release binaries
+        id: build
+        run: ./.github/ci/verify.ps1 Build
+
+      - name: Offline bootstrap, IPC and pinned consumers
+        id: smoke
+        timeout-minutes: 8
+        run: ./.github/ci/verify.ps1 Smoke
+
+      - name: Write stage results
+        if: always()
+        env:
+          HOST_RESULT: ${{ steps.host.outcome }}
+          FETCH_RESULT: ${{ steps.fetch.outcome }}
+          CHECKS_RESULT: ${{ steps.checks.outcome }}
+          BUILD_RESULT: ${{ steps.build.outcome }}
+          SMOKE_RESULT: ${{ steps.smoke.outcome }}
+        run: |
+          $env:CI_LOGS = Join-Path $env:RUNNER_TEMP 'cirnet-ci-logs'
+          New-Item -ItemType Directory -Force $env:CI_LOGS | Out-Null
+          $results = [ordered]@{}
+          foreach ($stage in 'host','fetch','checks','build','smoke') {
+            $results[$stage] = switch ([Environment]::GetEnvironmentVariable($stage.ToUpperInvariant() + '_RESULT')) {
+              'success' { 'PASS' }
+              'failure' { if ($stage -eq 'host') { 'BLOCKED' } else { 'FAIL' } }
+              'cancelled' { 'CANCELLED' }
+              default { 'NOT_RUN' }
+            }
+          }
+          $results | ConvertTo-Json | Set-Content (Join-Path $env:CI_LOGS 'results.json')
+          $results.GetEnumerator() | ForEach-Object { "- $($_.Key) **$($_.Value)**" } |
+            Add-Content $env:GITHUB_STEP_SUMMARY
+
+      - name: Save Cargo caches from master
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master' && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+            target/release
+          key: ${{ steps.cache.outputs.cache-primary-key }}
+
+      - name: Package verified release
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+        run: |
+          $python = if ($IsWindows) { 'python' } else { 'python3' }
+          & $python .github/ci/package.py
+
+      - name: Upload release candidate
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.target }}-${{ github.sha }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cirnet-ci-release/
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: diagnostics-${{ matrix.target }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/cirnet-ci-logs/
+          if-no-files-found: error
+          retention-days: 14

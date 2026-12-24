@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- Add native Windows x64 and Ubuntu 26.04 LTS x64 GitHub Actions gates, pinned CLI and Testing smoke tests, and checksummed release candidates with verification evidence.
+
 - Allow the Linux bootstrap to run on Ubuntu 26.04 LTS x64 alongside Ubuntu 24.04 LTS x64.
 - Read committed Git inputs up to 16 MiB on Linux while retaining the existing provider, Git metadata and version-probe output limits.
 - Run Linux metadata and version probes through the provider supervisor. Clean up descendants on cancellation, timeout or service interruption, and reject excess provider output even after a successful command exit.
