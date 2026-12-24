@@ -63,6 +63,35 @@ fn check_socket(path: &Path) -> Result<bool> {
     }
 }
 
+fn service_lock(directory: &Path, create: bool) -> io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(create)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(directory.join("service.lock"))
+}
+
+fn service_lock_is_free(socket: &Path) -> Result<bool> {
+    let directory = socket.parent().context("Invalid socket path")?;
+    if !directory.try_exists()? {
+        return Ok(true);
+    }
+    check_directory(directory)?;
+    let lock = match service_lock(directory, false) {
+        Ok(lock) => lock,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(error) => return Err(error.into()),
+    };
+    match lock.try_lock() {
+        Ok(()) => Ok(true),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(false),
+        Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
 pub fn serve(root: Root) -> Result<()> {
     ensure!(
         !current_token_is_elevated()?,
@@ -76,14 +105,7 @@ pub fn serve(root: Root) -> Result<()> {
         Err(error) => return Err(error.into()),
     }
     check_directory(directory)?;
-    let singleton = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(directory.join("service.lock"))?;
+    let singleton = service_lock(directory, true)?;
     singleton
         .try_lock()
         .context("Toolchains service already owns this root")?;
@@ -208,7 +230,7 @@ pub fn call(root: &Root, request: &Request, start: bool) -> Result<Reply> {
                     }
                 } else if !start {
                     anyhow::bail!("Toolchains service is not running");
-                } else if !launched {
+                } else if !launched && service_lock_is_free(&socket)? {
                     Command::new(&executable)
                         .arg("serve")
                         .current_dir(root.path())

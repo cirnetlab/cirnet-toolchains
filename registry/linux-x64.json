@@ -1,4 +1,43 @@
 {
+  "git": [
+    {
+      "version": "2.56.1",
+      "source": {
+        "provider": "git_source",
+        "artifact": {
+          "url": "https://www.kernel.org/pub/software/scm/git/git-2.56.1.tar.xz",
+          "sha256": "f0b0bf89264b9bd2e1c640363e7529643989da76281600473c50745cd34a607f"
+        }
+      }
+    }
+  ],
+  "python": [
+    {
+      "version": "3.14.11",
+      "source": {
+        "provider": "official_tar",
+        "artifact": {
+          "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20261215/cpython-3.14.11%2B20261215-x86_64-unknown-linux-gnu-install_only.tar.gz",
+          "sha256": "a4077fcbc4043af06bde0e6739bacc660dcbacb52d39d0f69287031f6113d018"
+        },
+        "executable": "bin/python3.14"
+      }
+    }
+  ],
+  "qt": [
+    {
+      "version": "6.11.2",
+      "source": {
+        "provider": "qt_online",
+        "artifact": {
+          "url": "https://download.qt.io/archive/online_installers/4.11/qt-online-installer-linux-x64-4.11.1.run",
+          "sha256": "fd6135c006c15f0ee9163d9ce2794547a593c5af6f3f5dd2eef619d846a86224"
+        },
+        "installer_version": "4.11.1",
+        "component": "qt.qt6.6112.linux_gcc_64"
+      }
+    }
+  ],
   "node": [
     {
       "version": "26.12.1",

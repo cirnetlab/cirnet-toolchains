@@ -4,6 +4,9 @@
 
 ## Unreleased
 
+- Recover retained storage before workspace resolution, defer client activation until the replacement service is ready, and keep Linux installation leases through provider cleanup.
+- Recognize canonical CIRNETLAB Git origins independent of repository names and add reviewed Linux Git, CPython and Qt providers.
+
 - Add reviewed automatic workspace setup, Ubuntu x64 Unix socket transport and a platform-specific package catalog and storage namespace.
 
 - Page large workspace previews, return bounded submission responses, and find journaled jobs by workspace fingerprint.

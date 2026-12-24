@@ -166,6 +166,8 @@ pub(crate) struct Manager {
 
 impl Manager {
     pub fn open(root: Root) -> Result<Arc<Self>> {
+        #[cfg(target_os = "linux")]
+        let _provider = crate::linux_worker::recovery_lock(&root)?;
         let dir = root.path().join("jobs");
         fs::create_dir_all(&dir)?;
         let mut jobs = BTreeMap::new();
@@ -219,12 +221,14 @@ impl Manager {
     pub fn dispatch(self: &Arc<Self>, action: Action) -> Result<Value> {
         match action {
             Action::Status {} => {
-                let registry = self.registry()?;
+                let registry = self.registry();
                 let state = self.state.lock().unwrap();
                 Ok(json!({"pid": std::process::id(), "root": self.root.path(),
                         "config_path": self.root.path().join("config.json"), "service": self.identity,
                         "client_matches_service": true,
-                        "managed_path": registry.managed_path(), "development_path": registry.stores()[1], "testing_path": registry.stores()[2],
+                        "managed_path": registry.as_ref().ok().map(Registry::managed_path),
+                        "development_path": registry.as_ref().ok().map(|r| r.stores()[1]), "testing_path": registry.as_ref().ok().map(|r| r.stores()[2]),
+                        "storage_error": registry.err().map(|error| format!("{error:#}")),
                         "active_jobs": state.jobs.values().filter(|j| j.phase.active()).count(), "stopping": state.stop}))
             }
             Action::Stop {} => {
@@ -241,66 +245,14 @@ impl Manager {
             Action::Storage {
                 development_root,
                 testing_root,
+            } => self.configure_storage(development_root, testing_root, None, None),
+            Action::ConfigureStorage {
+                development_root,
+                testing_root,
+                managed_root,
+                existing_root,
             } => {
-                if development_root.is_some() || testing_root.is_some() {
-                    let state = self.state.lock().unwrap();
-                    ensure!(
-                        !state.stop
-                            && state.active.is_none()
-                            && state.jobs.values().all(|job| !job.phase.active()),
-                        "Wait for the provisioning queue to finish before selecting storage"
-                    );
-                    let mut config: crate::registry::Config =
-                        read_json(&self.root.path().join("config.json"))?.unwrap_or_default();
-                    if let Some(path) = development_root {
-                        config.development_root =
-                            Some(crate::store::display_path(&Root::local_path(&path)?).into());
-                    }
-                    if let Some(path) = testing_root {
-                        config.testing_root =
-                            Some(crate::store::display_path(&Root::local_path(&path)?).into());
-                    }
-                    if let Some(testing) = &config.testing_root {
-                        let retained = testing.join(if cfg!(windows) {
-                            ".cirnet-toolchains/storage.json"
-                        } else {
-                            ".cirnet-toolchains/linux-x64/storage.json"
-                        });
-                        let existing: Option<Value> = read_json(&retained)?;
-                        if let Some(record) = &existing {
-                            ensure!(
-                                record["schema"] == 1 && record["testing_root"].is_string(),
-                                "Invalid retained tool storage record"
-                            );
-                        }
-                        let location = crate::store::display_path(testing);
-                        if existing
-                            .as_ref()
-                            .is_none_or(|record| record["testing_root"] != location)
-                        {
-                            let legacy = config
-                                .existing_root
-                                .as_deref()
-                                .map(crate::store::display_path)
-                                .or_else(|| {
-                                    existing
-                                        .as_ref()?
-                                        .get("existing_root")?
-                                        .as_str()
-                                        .map(str::to_owned)
-                                });
-                            write_json(
-                                &retained,
-                                &json!({"schema":1,"testing_root":location,"existing_root":legacy}),
-                            )?;
-                        }
-                    }
-                    write_json(&self.root.path().join("config.json"), &config)?;
-                }
-                let registry = self.registry()?;
-                Ok(
-                    json!({"state":self.root.path(),"development":registry.stores()[1],"testing":registry.stores()[2],"legacy":registry.stores()[0]}),
-                )
+                self.configure_storage(development_root, testing_root, managed_root, existing_root)
             }
             Action::Workspace {
                 root,
@@ -444,6 +396,96 @@ impl Manager {
         }
     }
 
+    fn configure_storage(
+        &self,
+        development: Option<PathBuf>,
+        testing: Option<PathBuf>,
+        managed: Option<PathBuf>,
+        existing: Option<PathBuf>,
+    ) -> Result<Value> {
+        if development.is_some() || testing.is_some() || managed.is_some() || existing.is_some() {
+            let state = self.state.lock().unwrap();
+            ensure!(
+                !state.stop
+                    && state.active.is_none()
+                    && state.jobs.values().all(|job| !job.phase.active()),
+                "Wait for the provisioning queue to finish before selecting storage"
+            );
+            let config_path = self.root.path().join("config.json");
+            let mut config: crate::registry::Config = read_json(&config_path)?.unwrap_or_default();
+            let changed_testing = testing
+                .as_deref()
+                .map(Registry::storage_directory)
+                .transpose()?;
+            for (setting, value) in [
+                (&mut config.development_root, development),
+                (&mut config.testing_root, testing),
+                (&mut config.managed_root, managed),
+                (&mut config.existing_root, existing),
+            ] {
+                if let Some(path) = value {
+                    *setting = Some(
+                        crate::store::display_path(&Registry::storage_directory(&path)?).into(),
+                    );
+                }
+            }
+            let retained = changed_testing
+                .as_ref()
+                .map(|path| Registry::platform_store(path).join("storage.json"));
+            let marker: Option<Value> = retained.as_deref().map(read_json).transpose()?.flatten();
+            if let Some(marker) = &marker {
+                ensure!(
+                    marker["schema"] == 1 && marker["testing_root"].is_string(),
+                    "Invalid retained testing storage record"
+                );
+            }
+            // Rebase inherited paths only when the retained record identifies which root moved.
+            if let (Some(path), Some(old)) = (
+                &changed_testing,
+                marker.as_ref().and_then(|m| m["testing_root"].as_str()),
+            ) {
+                for setting in [&mut config.managed_root, &mut config.existing_root] {
+                    if setting.as_deref() == Some(std::path::Path::new(old))
+                        && Registry::storage_directory(std::path::Path::new(old)).is_err()
+                    {
+                        *setting = Some(crate::store::display_path(path).into());
+                    }
+                }
+            }
+            let proposed = Registry::with_config(self.root.clone(), config)?;
+            if let (Some(path), Some(retained)) = (changed_testing, retained) {
+                let folder = Root::at(&Registry::platform_store(&path))?;
+                ensure!(
+                    folder.path() == Registry::platform_store(&path),
+                    "Managed tool storage must not redirect"
+                );
+                write_json(
+                    &retained,
+                    &json!({
+                        "schema": 1,
+                        "testing_root": crate::store::display_path(&path),
+                        "previous_testing_root": marker.as_ref().and_then(|old| {
+                            let location = crate::store::display_path(&path);
+                            old["testing_root"].as_str().filter(|old| *old != location)
+                                .or_else(|| old["previous_testing_root"].as_str())
+                        }),
+                        "existing_root": proposed.config.existing_root
+                    }),
+                )?;
+            }
+            // Store only owner configuration. Bundled package defaults are loaded on demand.
+            let mut config: crate::registry::Config = read_json(&config_path)?.unwrap_or_default();
+            config.development_root = proposed.config.development_root.clone();
+            config.testing_root = proposed.config.testing_root.clone();
+            config.managed_root = proposed.config.managed_root.clone();
+            config.existing_root = proposed.config.existing_root.clone();
+            write_json(&config_path, &config)?;
+        }
+        let registry = self.registry()?;
+        Ok(
+            json!({"state":self.root.path(),"development":registry.stores()[1],"testing":registry.stores()[2],"legacy":registry.stores()[0]}),
+        )
+    }
     fn registry(&self) -> Result<Registry> {
         Registry::open(self.root.clone())
     }
@@ -769,6 +811,16 @@ impl Manager {
         } else {
             Some(registry.lock_managed()?)
         };
+        #[cfg(target_os = "linux")]
+        let _install_lock = _install_lock
+            .map(|mut locks| {
+                locks.push(crate::linux_worker::recovery_lock(&self.root)?);
+                Ok::<_, anyhow::Error>(locks)
+            })
+            .transpose()?;
+        #[cfg(target_os = "linux")]
+        let _worker_locks =
+            crate::linux_worker::InstallLocks::borrow(_install_lock.as_deref().unwrap_or_default());
         let plan = provision::preview(&registry, &job.profile, job.operation, job.offline)?;
         if let Some(review) = &job.workspace_review {
             ensure!(

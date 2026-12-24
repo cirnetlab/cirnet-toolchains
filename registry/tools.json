@@ -25,5 +25,6 @@
     "vitest": {"tier":"testing","executable":"vitest","probe":[],"depends":["npm"]},
     "cxx": {"tier":"system","executable":"c++","probe":["-dumpfullversion"]},
     "pkg-config": {"tier":"system","executable":"pkg-config","probe":["--version"]},
-    "make": {"tier":"system","executable":"make","probe":["--version"]}
+    "make": {"tier":"system","executable":"make","probe":["--version"]},
+    "qt-system-libs": {"tier":"system","executable":"pkg-config","probe":["--modversion","gl","xcb","xkbcommon"],"depends":["pkg-config"]}
 }}

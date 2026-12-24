@@ -39,6 +39,12 @@ pub enum Action {
         development_root: Option<PathBuf>,
         testing_root: Option<PathBuf>,
     },
+    ConfigureStorage {
+        development_root: Option<PathBuf>,
+        testing_root: Option<PathBuf>,
+        managed_root: Option<PathBuf>,
+        existing_root: Option<PathBuf>,
+    },
     Workspace {
         root: PathBuf,
         #[serde(default)]

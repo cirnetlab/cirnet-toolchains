@@ -2,16 +2,20 @@ use std::{
     fs::{self, File},
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
     sync::atomic::{AtomicBool, Ordering},
-    thread,
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 #[cfg(windows)]
-use std::os::windows::{io::AsRawHandle, process::CommandExt};
+use std::{
+    os::windows::{io::AsRawHandle, process::CommandExt},
+    process::Stdio,
+    thread,
+    time::Instant,
+};
 #[cfg(windows)]
 use windows_sys::Win32::{
     Foundation::{CloseHandle, HANDLE},
@@ -71,6 +75,9 @@ enum Provider {
         )]
         strip_components: u8,
     },
+    GitSource {
+        artifact: Artifact,
+    },
     QtOnline {
         artifact: Artifact,
         installer_version: String,
@@ -120,6 +127,13 @@ impl Package {
             "Invalid configured package version"
         );
         match &self.provider {
+            Provider::GitSource { artifact } => {
+                ensure!(
+                    cfg!(target_os = "linux"),
+                    "Git source provider requires Linux"
+                );
+                validate_artifact(artifact)?;
+            }
             Provider::PortableZip {
                 artifact,
                 executable,
@@ -137,18 +151,16 @@ impl Package {
                 installer_version,
                 component,
             } => {
-                ensure!(
-                    cfg!(windows),
-                    "Qt Online Installer is unavailable on this platform"
-                );
                 validate_artifact(artifact)?;
+                let platform = if cfg!(windows) {
+                    "win64_msvc2022_64"
+                } else {
+                    "linux_gcc_64"
+                };
                 ensure!(
                     version_tuple(installer_version).is_some()
                         && component
-                            == &format!(
-                                "qt.qt6.{}.win64_msvc2022_64",
-                                self.version.replace('.', "")
-                            ),
+                            == &format!("qt.qt6.{}.{platform}", self.version.replace('.', ""),),
                     "Invalid Qt SDK selection"
                 );
             }
@@ -243,6 +255,7 @@ impl Package {
                 | Provider::QtOnline { .. }
                 | Provider::Winget { .. }
                 | Provider::CargoSource { .. }
+                | Provider::GitSource { .. }
         )
     }
 }
@@ -551,7 +564,10 @@ fn owner_action(tool: &str) -> &'static str {
             "Have the owner provision pkg-config for the selected native development libraries."
         }
         "git" if cfg!(target_os = "linux") => {
-            "Have the owner provision Git through Ubuntu's package manager."
+            "Select a compatible system Git or review the pinned user-level build. Have the owner provide the compiler, make and Git development libraries."
+        }
+        "qt-system-libs" => {
+            "Have the owner provide the OpenGL, XCB and xkbcommon development packages for the Qt kit."
         }
         "python" | "pip" if cfg!(target_os = "linux") => {
             "Have the owner provision a compatible Python 3 and pip, or configure their verified user-level distribution."
@@ -684,7 +700,7 @@ fn install(
     let stage = tempfile::Builder::new()
         .prefix("staging-")
         .tempdir_in(&base)?;
-    let (executable, provider, sha256) = match &package.provider {
+    let (executable, provider, sha256): (&Path, &str, Option<String>) = match &package.provider {
         Provider::PortableZip {
             artifact,
             executable,
@@ -693,24 +709,38 @@ fn install(
             extract(&archive, stage.path(), stop)?;
             (executable, "portable_zip", Some(artifact.sha256.clone()))
         }
+        Provider::GitSource { artifact } => {
+            let archive = cache(store, root.path(), artifact, offline, stop, log)?;
+            let source = tempfile::tempdir_in(&base)?;
+            extract_tar(&archive, source.path(), 1, stop, log)?;
+            let mut make = Command::new(system_tool("make")?);
+            make.current_dir(source.path())
+                .env_remove("MAKEFLAGS")
+                .args([
+                    "-j2",
+                    "RUNTIME_PREFIX=YesPlease",
+                    "prefix=/usr",
+                    "NO_TCLTK=YesPlease",
+                    "NO_GETTEXT=YesPlease",
+                    "NO_PERL=YesPlease",
+                ])
+                .arg(format!("DESTDIR={}", stage.path().display()))
+                .arg("install");
+            run(&make, stop, SOURCE_TIMEOUT, log)
+                .context("Git source build requires make, a C compiler, and the Ubuntu curl, OpenSSL, zlib and expat development libraries")?;
+            (
+                Path::new("usr/bin/git"),
+                "git_source",
+                Some(artifact.sha256.clone()),
+            )
+        }
         Provider::OfficialTar {
             artifact,
             executable,
             strip_components,
         } => {
             let archive = cache(store, root.path(), artifact, offline, stop, log)?;
-            let mut command = Command::new(system_tool(&exe_name("tar"))?);
-            command
-                .current_dir(stage.path())
-                .env_remove("TAR_OPTIONS")
-                .arg("-xf")
-                .arg(archive)
-                .arg(format!("--strip-components={strip_components}"))
-                .arg("-C")
-                .arg(stage.path());
-            #[cfg(target_os = "linux")]
-            command.args(["--no-same-owner", "--no-same-permissions"]);
-            run(&command, stop, SOURCE_TIMEOUT, log)?;
+            extract_tar(&archive, stage.path(), *strip_components, stop, log)?;
             (executable, "official_tar", Some(artifact.sha256.clone()))
         }
         Provider::QtOnline {
@@ -722,44 +752,53 @@ fn install(
             let installer = cache(store, root.path(), artifact, false, stop, log)?;
             let exe = stage
                 .path()
-                .join(format!("qt-online-{installer_version}.exe"));
+                .join(exe_name(&format!("qt-online-{installer_version}")));
             fs::copy(installer, &exe)?;
             ensure!(
                 file_digest(&exe)? == artifact.sha256,
                 "Qt installer bytes changed"
             );
-            let powershell = system_tool("WindowsPowerShell/v1.0/powershell.exe")?;
-            let verify = "$s=Get-AuthenticodeSignature -LiteralPath $env:CIRNET_QT_INSTALLER; if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notlike 'CN=The QT Company Oy,*') { exit 1 }";
-            run(
-                Command::new(powershell)
-                    .current_dir(stage.path())
-                    .args(["-NoProfile", "-NonInteractive", "-Command", verify])
-                    .env("CIRNET_QT_INSTALLER", &exe),
-                stop,
-                Duration::from_secs(45),
-                log,
-            )
-            .context("Qt installer Authenticode verification failed")?;
+            #[cfg(windows)]
+            {
+                let powershell = system_tool("WindowsPowerShell/v1.0/powershell.exe")?;
+                let verify = "$s=Get-AuthenticodeSignature -LiteralPath $env:CIRNET_QT_INSTALLER; if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notlike 'CN=The QT Company Oy,*') { exit 1 }";
+                run(
+                    Command::new(powershell)
+                        .current_dir(stage.path())
+                        .args(["-NoProfile", "-NonInteractive", "-Command", verify])
+                        .env("CIRNET_QT_INSTALLER", &exe),
+                    stop,
+                    Duration::from_secs(45),
+                    log,
+                )
+                .context("Qt installer Authenticode verification failed")?;
+            }
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&exe, fs::Permissions::from_mode(0o700))?;
+            }
             let destination = base.join(format!(
                 "install-{:016x}",
                 SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
             ));
-            run(
-                Command::new(exe)
-                    .current_dir(stage.path())
-                    .arg("--root")
-                    .arg(&destination)
-                    .args([
-                        "--accept-licenses",
-                        "--confirm-command",
-                        "install",
-                        component,
-                    ]),
-                stop,
-                SOURCE_TIMEOUT,
-                log,
-            )?;
-            let relative = PathBuf::from(&package.version).join("msvc2022_64/bin/qmake.exe");
+            let mut installer = Command::new(exe);
+            installer
+                .current_dir(stage.path())
+                .arg("--root")
+                .arg(&destination)
+                .args(["--accept-licenses", "--confirm-command"]);
+            #[cfg(target_os = "linux")]
+            installer
+                .arg("--default-answer")
+                .env("QT_QPA_PLATFORM", "offscreen");
+            installer.args(["install", component]);
+            run(&installer, stop, SOURCE_TIMEOUT, log)?;
+            let relative = PathBuf::from(&package.version).join(if cfg!(windows) {
+                "msvc2022_64/bin/qmake.exe"
+            } else {
+                "gcc_64/bin/qmake"
+            });
             finish_install(
                 registry,
                 tool,
@@ -942,6 +981,17 @@ fn finish_install(
         )?;
     }
     let mut entrypoints = std::collections::BTreeMap::new();
+    #[cfg(target_os = "linux")]
+    if tool == "qt" {
+        for file in
+            crate::registry::linux_qt_files(&binary).context("Qt kit lacks required modules")?
+        {
+            let path = file
+                .strip_prefix(installed)
+                .context("Qt kit resolves outside its generation")?;
+            entrypoints.insert(path.to_owned(), file_digest(&file)?);
+        }
+    }
     if tool == "node" {
         let bin = executable
             .parent()
@@ -1259,6 +1309,27 @@ fn system_tool(name: &str) -> Result<PathBuf> {
         );
         Ok(executable)
     }
+}
+
+fn extract_tar(
+    archive: &Path,
+    destination: &Path,
+    strip_components: u8,
+    stop: &AtomicBool,
+    log: &mut File,
+) -> Result<()> {
+    let mut command = Command::new(system_tool(&exe_name("tar"))?);
+    command
+        .current_dir(destination)
+        .env_remove("TAR_OPTIONS")
+        .arg("-xf")
+        .arg(archive)
+        .arg(format!("--strip-components={strip_components}"))
+        .arg("-C")
+        .arg(destination);
+    #[cfg(target_os = "linux")]
+    command.args(["--no-same-owner", "--no-same-permissions"]);
+    run(&command, stop, SOURCE_TIMEOUT, log)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1656,64 +1727,7 @@ fn run(command: &Command, stop: &AtomicBool, limit: Duration, log: &mut File) ->
 }
 
 #[cfg(target_os = "linux")]
-fn run(command: &Command, stop: &AtomicBool, limit: Duration, log: &mut File) -> Result<()> {
-    use std::io::Seek;
-    use std::os::unix::process::CommandExt;
-
-    struct ProcessGroup(i32);
-    impl Drop for ProcessGroup {
-        fn drop(&mut self) {
-            // SAFETY: The negative ID selects the isolated child process group.
-            unsafe {
-                libc::kill(-self.0, libc::SIGKILL);
-            }
-        }
-    }
-
-    checkpoint(stop)?;
-    let capture = tempfile::tempfile()?;
-    let mut invocation = Command::new(command.get_program());
-    invocation
-        .args(command.get_args())
-        .current_dir(
-            command
-                .get_current_dir()
-                .context("Provider work directory is required")?,
-        )
-        .stdin(Stdio::null())
-        .stdout(capture.try_clone()?)
-        .stderr(capture.try_clone()?)
-        .process_group(0);
-    for (key, value) in command.get_envs() {
-        if let Some(value) = value {
-            invocation.env(key, value);
-        } else {
-            invocation.env_remove(key);
-        }
-    }
-    let mut child = invocation.spawn()?;
-    let group = ProcessGroup(i32::try_from(child.id())?);
-    let until = Instant::now() + limit;
-    let result = loop {
-        if stop.load(Ordering::Acquire)
-            || Instant::now() >= until
-            || capture.metadata()?.len() > 1024 * 1024
-        {
-            drop(group);
-            let _ = child.wait();
-            bail!("Provider cancelled, timed out or exceeded the output limit");
-        }
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        thread::sleep(Duration::from_millis(50));
-    };
-    drop(group);
-    (&capture).rewind()?;
-    io::copy(&mut capture.take(1024 * 1024), log)?;
-    ensure!(result.success(), "Provider failed with {result}");
-    Ok(())
-}
+use crate::linux_worker::run;
 
 #[cfg(test)]
 mod tests {

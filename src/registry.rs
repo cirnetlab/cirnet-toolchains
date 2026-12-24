@@ -373,12 +373,12 @@ fn repository_id(value: &str) -> Option<String> {
     if slug == "cirnet-rules" {
         return Some("cirnet-testing".into());
     }
-    let name = slug.strip_prefix("cirnet-")?;
-    (!name.is_empty()
-        && name.len() <= 64
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'))
+    (!slug.is_empty()
+        && slug.len() <= 100
+        && !matches!(slug, "." | ".." | ".git")
+        && slug.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"-_.".contains(&byte)
+        }))
     .then(|| slug.to_owned())
 }
 
@@ -419,54 +419,87 @@ impl Catalog {
 
 impl Registry {
     pub fn open(root: Root) -> Result<Self> {
+        let config = Self::configuration(&root)?;
+        Self::with_config(root, config)
+    }
+
+    pub(crate) fn configuration(root: &Root) -> Result<Config> {
+        let mut config: Config = read_json(&root.path().join("config.json"))?.unwrap_or_default();
+        for (key, setting) in [
+            ("CIRNET_TOOLCHAINS_EXISTING_ROOT", &mut config.existing_root),
+            ("CIRNET_TOOLCHAINS_MANAGED_ROOT", &mut config.managed_root),
+            (
+                "CIRNET_TOOLCHAINS_DEVELOPMENT_ROOT",
+                &mut config.development_root,
+            ),
+            ("CIRNET_TOOLCHAINS_TESTING_ROOT", &mut config.testing_root),
+        ] {
+            if let Some(path) = env::var_os(key) {
+                *setting = Some(path.into());
+            }
+        }
+        Ok(config)
+    }
+
+    pub(crate) fn discovery(root: Root, mut config: Config) -> Result<Self> {
+        for setting in [
+            &mut config.existing_root,
+            &mut config.managed_root,
+            &mut config.development_root,
+            &mut config.testing_root,
+        ] {
+            if setting
+                .as_ref()
+                .is_some_and(|path| Self::storage_directory(path).is_err())
+            {
+                *setting = None;
+            }
+        }
+        Self::with_config(root, config)
+    }
+
+    pub(crate) fn storage_directory(path: &Path) -> Result<PathBuf> {
+        let selected = Root::local_path(path)?;
+        fs::read_dir(&selected)
+            .with_context(|| format!("Tool storage is inaccessible: {}", path.display()))?;
+        Ok(selected)
+    }
+
+    pub(crate) fn platform_store(path: &Path) -> PathBuf {
+        let path = path.join(".cirnet-toolchains");
+        if cfg!(windows) {
+            path
+        } else {
+            path.join("linux-x64")
+        }
+    }
+
+    pub(crate) fn with_config(root: Root, mut config: Config) -> Result<Self> {
         let mut catalog: Catalog = serde_json::from_str(CATALOG)?;
         ensure!(catalog.schema == 1, "Unsupported tool catalog");
         if cfg!(target_os = "linux") {
             catalog.tools.get_mut("qt").unwrap().depends =
-                vec!["cmake".into(), "cxx".into(), "pkg-config".into()];
+                vec!["cmake".into(), "cxx".into(), "qt-system-libs".into()];
             catalog.tools.get_mut("qt").unwrap().executable = "qmake6".into();
             catalog.tools.get_mut("python").unwrap().executable = "python3".into();
-            catalog.tools.get_mut("python").unwrap().tier = Tier::System;
-            catalog.tools.get_mut("pip").unwrap().tier = Tier::System;
-            catalog.tools.get_mut("git").unwrap().tier = Tier::System;
             catalog.tools.get_mut("cxx").unwrap().depends = vec!["make".into()];
         }
         catalog.order(catalog.tools.keys().cloned())?;
-        let mut config: Config = read_json(&root.path().join("config.json"))?.unwrap_or_default();
-        config.existing_root = env::var_os("CIRNET_TOOLCHAINS_EXISTING_ROOT")
-            .map(PathBuf::from)
-            .or(config.existing_root);
         if cfg!(target_os = "linux") && config.existing_root.is_none() {
             config.existing_root = config.testing_root.clone();
         }
-        let platform_store = |path: &Path| {
-            let path = path.join(".cirnet-toolchains");
-            if cfg!(windows) {
-                path
-            } else {
-                path.join("linux-x64")
-            }
-        };
-        let configured_store = env::var_os("CIRNET_TOOLCHAINS_MANAGED_ROOT")
-            .map(PathBuf::from)
-            .or_else(|| config.managed_root.clone());
-        let managed = match configured_store {
-            Some(path) => platform_store(&Root::local_path(&path)?),
+        let managed = match config.managed_root.as_deref() {
+            Some(path) => Self::platform_store(&Self::storage_directory(path)?),
             None => root.path().to_path_buf(),
         };
         let configured_tier = |path: Option<&Path>| -> Result<PathBuf> {
             Ok(match path {
-                Some(path) => platform_store(&Root::local_path(path)?),
+                Some(path) => Self::platform_store(&Self::storage_directory(path)?),
                 None => managed.clone(),
             })
         };
         let development = configured_tier(config.development_root.as_deref())?;
-        let testing_override = env::var_os("CIRNET_TOOLCHAINS_TESTING_ROOT").map(PathBuf::from);
-        let testing = configured_tier(
-            testing_override
-                .as_deref()
-                .or(config.testing_root.as_deref()),
-        )?;
+        let testing = configured_tier(config.testing_root.as_deref())?;
         for (id, candidates) in &config.executables {
             ensure!(
                 catalog.tools.contains_key(id),
@@ -479,6 +512,7 @@ impl Registry {
         }
         if let Some(path) = &config.existing_root {
             ensure!(path.is_absolute(), "Existing tool storage must be absolute");
+            Self::storage_directory(path)?;
         }
         {
             #[cfg(windows)]
@@ -574,7 +608,13 @@ impl Registry {
                 managed.path() == path,
                 "Managed tool storage must not redirect"
             );
-            let lock = fs::OpenOptions::new()
+            let mut options = fs::OpenOptions::new();
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.custom_flags(libc::O_NOFOLLOW).mode(0o600);
+            }
+            let lock = options
                 .create(true)
                 .truncate(false)
                 .read(true)
@@ -636,7 +676,7 @@ impl Registry {
                     .context("Configure the canonical CIRNETLAB Git origin")?;
                 let Some(id) = repository_id(&origin) else {
                     blocked = explicit;
-                    bail!("Git origin is outside CIRNETLAB or has an unsupported name");
+                    bail!("Git origin is not a canonical CIRNETLAB repository URL");
                 };
                 Ok::<_, anyhow::Error>((path, id))
             })();
@@ -1301,6 +1341,16 @@ impl Registry {
             };
             match tool {
                 Some(tool) => {
+                    #[cfg(target_os = "linux")]
+                    if id == "qt"
+                        && let Some(prefix) = query_qt(&tool.executable, "QT_INSTALL_PREFIX")
+                    {
+                        variables.insert(
+                            "CMAKE_PREFIX_PATH".into(),
+                            crate::store::display_path(&prefix),
+                        );
+                        variables.insert("QTDIR".into(), crate::store::display_path(&prefix));
+                    }
                     if id == "rustc" {
                         variables.insert(
                             "RUSTC".into(),
@@ -1513,6 +1563,17 @@ impl Registry {
                         None,
                     ));
                 }
+            }
+            #[cfg(target_os = "linux")]
+            if id == "qt"
+                && let Some(root) = env::var_os("QTDIR")
+                    .map(PathBuf::from)
+                    .filter(|path| path.is_absolute())
+            {
+                paths.extend(
+                    ["bin/qmake6", "bin/qmake"]
+                        .map(|name| (root.join(name), "qt_kit".into(), None)),
+                );
             }
             if let Some(path) = env::var_os("PATH") {
                 paths.extend(
@@ -1789,7 +1850,7 @@ impl Registry {
                 (archive_path.unwrap_or_else(|| path.clone()), hash.clone())
             })
             .collect();
-        (recorded == expected).then_some((root, actual))
+        retained_browser_proof(&self.testing, &recorded, &expected).then_some((root, actual))
     }
 
     pub(crate) fn browser_files(modules: &Path, root: &Path) -> Option<BTreeMap<PathBuf, String>> {
@@ -2078,27 +2139,68 @@ fn direct_rust(path: &Path) -> bool {
             })
 }
 
+fn retained_browser_proof(
+    store: &Path,
+    recorded: &BTreeMap<PathBuf, String>,
+    expected: &BTreeMap<PathBuf, String>,
+) -> bool {
+    if recorded == expected {
+        return true;
+    }
+    if recorded.len() != expected.len() {
+        return false;
+    }
+    let Some((first, digest)) = expected.first_key_value() else {
+        return false;
+    };
+    let Ok(relative) = first.strip_prefix(store) else {
+        return false;
+    };
+    // A moved store has one old absolute prefix for every browser and npm proof path.
+    // Compare the complete rebased set of relative paths and hashes.
+    recorded.iter().any(|(path, hash)| {
+        if !path.is_absolute() || hash != digest || !path.ends_with(relative) {
+            return false;
+        }
+        let Some(previous) = path.ancestors().nth(relative.components().count()) else {
+            return false;
+        };
+        expected.iter().all(|(path, hash)| {
+            path.strip_prefix(store)
+                .ok()
+                .filter(|relative| safe_relative(relative))
+                .is_some_and(|relative| recorded.get(&previous.join(relative)) == Some(hash))
+        })
+    })
+}
+
 #[cfg(target_os = "linux")]
 fn linux_qt_kit(qmake: &Path) -> bool {
-    let Ok(output) = capture(
-        Command::new(qmake).args(["-query", "QT_INSTALL_LIBS"]),
-        8192,
-    ) else {
-        return false;
-    };
-    let Ok(libs) = std::str::from_utf8(&output) else {
-        return false;
-    };
-    let libs = Path::new(libs.trim());
-    libs.is_absolute()
-        && ["Qt6Widgets", "Qt6Concurrent", "Qt6Test"]
-            .iter()
-            .all(|module| {
+    linux_qt_files(qmake).is_some()
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_qt_files(qmake: &Path) -> Option<Vec<PathBuf>> {
+    let libs = query_qt(qmake, "QT_INSTALL_LIBS")?;
+    ["Qt6Core", "Qt6Widgets", "Qt6Concurrent", "Qt6Test"]
+        .iter()
+        .flat_map(|module| {
+            [
                 libs.join("cmake")
                     .join(module)
-                    .join(format!("{module}Config.cmake"))
-                    .is_file()
-            })
+                    .join(format!("{module}Config.cmake")),
+                libs.join(format!("lib{module}.so.6")),
+            ]
+        })
+        .map(|path| path.canonicalize().ok().filter(|file| file.is_file()))
+        .collect()
+}
+
+#[cfg(target_os = "linux")]
+fn query_qt(qmake: &Path, key: &str) -> Option<PathBuf> {
+    let output = capture(Command::new(qmake).args(["-query", key]), 8192).ok()?;
+    let path = PathBuf::from(std::str::from_utf8(&output).ok()?.trim());
+    path.is_absolute().then_some(path)
 }
 
 fn rust_component(id: &str, rustc: &Identity) -> Option<Identity> {
@@ -2313,6 +2415,20 @@ mod tests {
             Some("cirnet-interface")
         );
         assert_eq!(
+            repository_id("ssh://git@github.com/CIRNETLAB/Hardware_Lab.v2.git").as_deref(),
+            Some("hardware_lab.v2")
+        );
+        assert_eq!(
+            repository_id("https://github.com/cirnetlab/cirnet-rules.git").as_deref(),
+            Some("cirnet-testing")
+        );
+        for invalid in ["..", "owner%2frepo", "repo?query", "repo#fragment"] {
+            assert_eq!(
+                repository_id(&format!("https://github.com/cirnetlab/{invalid}")),
+                None
+            );
+        }
+        assert_eq!(
             repository_id("https://github.com.example.invalid/cirnetlab/cirnet-cli"),
             None
         );
@@ -2447,4 +2563,31 @@ mod tests {
         assert!(requirements.contains_key("rustc"));
         Ok(())
     }
+}
+#[test]
+fn retained_browser_proof_requires_a_single_prefix_and_every_hash() {
+    let (old, new) = if cfg!(windows) {
+        ("C:/old", "C:/new")
+    } else {
+        ("/old", "/new")
+    };
+    let old = Path::new(old);
+    let new = Path::new(new);
+    let browser = "b/g-123/chromium-5/chrome";
+    let lock =
+        "web/pin/playwright/generations/install-1/node_modules/playwright-core/browsers.json";
+    let expected = BTreeMap::from([
+        (new.join(browser), "browser".into()),
+        (new.join(lock), "lock".into()),
+    ]);
+    let mut recorded = BTreeMap::from([
+        (old.join(browser), "browser".into()),
+        (old.join(lock), "lock".into()),
+    ]);
+    assert!(retained_browser_proof(new, &recorded, &expected));
+    recorded.insert(old.join(lock), "wrong".into());
+    assert!(!retained_browser_proof(new, &recorded, &expected));
+    recorded.remove(&old.join(lock));
+    recorded.insert(new.join(lock), "lock".into());
+    assert!(!retained_browser_proof(new, &recorded, &expected));
 }

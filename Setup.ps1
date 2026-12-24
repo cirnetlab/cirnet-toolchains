@@ -7,6 +7,7 @@ param(
     [string]$DevelopmentRoot,
     [string]$TestingRoot,
     [switch]$Auto,
+    [Parameter(DontShow)][switch]$AutoBootstrap,
     [switch]$Workspace,
     [string]$WorkspaceRoot = (Split-Path -Parent $PSScriptRoot),
     [switch]$PreviewOnly,
@@ -54,8 +55,8 @@ if ($Auto) {
     if ($PreviewOnly) {
         $options += '--preview'
     } else {
-        $bootstrap = @{}
-        foreach ($key in 'Root','ExistingRoot','ManagedRoot','DevelopmentRoot','SourceRevision','BuildFromSource','Prebuilt','PrebuiltSha256','PrebuiltVersion','Rustup','RustupSha256','Offline') {
+        $bootstrap = @{AutoBootstrap=$true}
+        foreach ($key in 'Root','SourceRevision','BuildFromSource','Prebuilt','PrebuiltSha256','PrebuiltVersion','Rustup','RustupSha256','Offline') {
             if ($PSBoundParameters.ContainsKey($key)) { $bootstrap[$key] = $PSBoundParameters[$key] }
         }
         try { $null = & $PSCommandPath @bootstrap }
@@ -66,6 +67,9 @@ if ($Auto) {
         }
         $options += '--configure'
         if ($TestingRoot) { $options += @('--testing-root', $TestingRoot) }
+        if ($DevelopmentRoot) { $options += @('--development-root', $DevelopmentRoot) }
+        if ($ManagedRoot) { $options += @('--managed-root', $ManagedRoot) }
+        if ($ExistingRoot) { $options += @('--existing-root', $ExistingRoot) }
     }
     $record = Join-Path $Root 'client.json'
     if (![IO.File]::Exists($record)) { throw 'Initialize Toolchains before running Auto preview.' }
@@ -436,13 +440,13 @@ try {
     }
     Assert-Hash $exe $sha256
     $changedClient = !$selected -or $selected.sha256 -cne $sha256 -or $selected.source_sha256 -cne $identity.source_sha256
-    if ($selected -and $selected.sha256 -cne $sha256) {
-        $env:CIRNET_TOOLCHAINS_ROOT = $Root
-        $null = Invoke-ToolchainsRequest @{action='status'}
-    }
+    $env:CIRNET_TOOLCHAINS_ROOT = $Root
     if ($changedClient) {
+        & $exe --bootstrap-ready
+        if ($LASTEXITCODE) { throw 'Replacement service is not ready. The previous client selection was retained.' }
         Update-ToolchainsJson $clientRecord @{schema=1; kind=$sourceKind; version=$version; sha256=$sha256; source_sha256=$identity.source_sha256; revision=$identity.revision; protocol=$identity.protocol; capabilities=$identity.capabilities}
     }
+    if ($AutoBootstrap) { return }
 
     $config = Join-Path $Root 'config.json'
     if ($ManagedRoot) {

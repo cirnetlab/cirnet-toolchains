@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 
 use crate::{
     protocol::{Action, Reply, Request, WorkspacePage, WorkspaceSection},
-    registry::{Config, Registry},
+    registry::Registry,
     store::{Root, read_json, write_json},
 };
 
@@ -96,7 +96,6 @@ fn wait_for_job(root: &Root, id: u64) -> Result<bool> {
     }
 }
 
-#[cfg(windows)]
 fn bootstrap_git(root: &Root, offline: bool) -> Result<()> {
     use crate::{
         protocol::{Operation, Profile},
@@ -122,8 +121,13 @@ fn bootstrap_git(root: &Root, offline: bool) -> Result<()> {
         offline,
     )?;
     println!("{}", serde_json::to_string_pretty(&plan.steps)?);
+    let question = if cfg!(target_os = "linux") {
+        "Approve building the reviewed Git source in user storage before workspace discovery?"
+    } else {
+        "Provision Git before workspace discovery?"
+    };
     ensure!(
-        confirm("Provision Git before workspace discovery?")?,
+        confirm(question)?,
         "Verified Git is required for workspace discovery"
     );
     let request = Request::new(Action::Submit {
@@ -131,7 +135,7 @@ fn bootstrap_git(root: &Root, offline: bool) -> Result<()> {
         operation: Operation::Setup,
         preview: plan.fingerprint,
         offline,
-        allow_installer: false,
+        allow_installer: cfg!(target_os = "linux"),
     });
     let job = checked(crate::call(root, &request, true)?)?;
     let id = job["id"].as_u64().context("Missing Git bootstrap job ID")?;
@@ -147,6 +151,9 @@ pub fn run(args: &[String]) -> Result<()> {
     let mut explicit = None;
     let mut anchor = env::current_dir()?;
     let mut testing = None;
+    let mut development = None;
+    let mut managed = None;
+    let mut existing = None;
     let mut repositories = Vec::new();
     let mut offline = false;
     let mut preview = false;
@@ -163,6 +170,9 @@ pub fn run(args: &[String]) -> Result<()> {
             "--workspace-root" => explicit = Some(PathBuf::from(value()?)),
             "--anchor" => anchor = PathBuf::from(value()?),
             "--testing-root" => testing = Some(PathBuf::from(value()?)),
+            "--development-root" => development = Some(PathBuf::from(value()?)),
+            "--managed-root" => managed = Some(PathBuf::from(value()?)),
+            "--existing-root" => existing = Some(PathBuf::from(value()?)),
             "--repository" => repositories.push(PathBuf::from(value()?)),
             "--preview-id" => approved = Some(value()?.to_owned()),
             "--offline" => offline = true,
@@ -179,14 +189,21 @@ pub fn run(args: &[String]) -> Result<()> {
     let root = Root::existing()?;
     let selection_path = root.path().join("workspace.json");
     let saved: Option<PathBuf> = read_json(&selection_path)?;
-    let registry = Registry::open(root.clone())?;
+    let registry = if configure || locate {
+        Registry::discovery(root.clone(), Registry::configuration(&root)?)?
+    } else {
+        Registry::open(root.clone()).context("Recover tool storage through automatic setup")?
+    };
     if !registry.git_available() {
-        #[cfg(windows)]
-        if configure && approved.is_none() && io::stdin().is_terminal() {
+        if configure
+            && approved.is_none()
+            && io::stdin().is_terminal()
+            && Registry::open(root.clone()).is_ok()
+        {
             bootstrap_git(&root, offline)?;
         }
         ensure!(
-            registry.git_available(),
+            registry.git_available() || configure,
             "Workspace discovery requires a verified Git executable. On Windows, review Git bootstrap with Setup.ps1 -Auto. On Ubuntu, have the owner provision Git."
         );
     }
@@ -210,23 +227,35 @@ pub fn run(args: &[String]) -> Result<()> {
         return Ok(());
     }
     if configure {
-        let config: Config = read_json(&root.path().join("config.json"))?.unwrap_or_default();
+        let config = Registry::configuration(&root)?;
         let selected =
             testing.or_else(|| env::var_os("CIRNET_TOOLCHAINS_TESTING_ROOT").map(PathBuf::from));
+        let explicitly_selected = selected.is_some();
+        let expected_testing = config
+            .testing_root
+            .as_deref()
+            .or(config.managed_root.as_deref());
         let mut testing = match selected {
-            Some(path) => Some(directory(&path)?),
-            None => config
-                .testing_root
-                .as_deref()
-                .and_then(|path| directory(path).ok())
+            Some(path) => Some(Registry::storage_directory(&path)?),
+            None => expected_testing
+                .and_then(|path| Registry::storage_directory(path).ok())
                 .or_else(|| {
                     workspace
                         .ancestors()
                         .take(2)
-                        .find_map(|parent| directory(&parent.join("tools-environment")).ok())
+                        .filter_map(|parent| {
+                            Registry::storage_directory(&parent.join("tools-environment")).ok()
+                        })
+                        .find(|path| expected_testing.is_none_or(|old| retained_at(path, old)))
                 }),
         };
-        if testing.is_none() && cfg!(target_os = "linux") {
+        if testing.is_none() && expected_testing.is_some() {
+            ensure!(
+                approved.is_none(),
+                "Recover the selected testing storage and review a fresh plan"
+            );
+            testing = Some(selection("Relocated testing storage")?);
+        } else if testing.is_none() && cfg!(target_os = "linux") {
             let parent = workspace
                 .parent()
                 .context("Select a workspace below the filesystem root")?;
@@ -250,24 +279,86 @@ pub fn run(args: &[String]) -> Result<()> {
                 testing = Some(directory(Path::new(answer.trim()))?);
             }
         }
-        if let Some(testing) = testing
-            && config
+        let repair = |selected: Option<PathBuf>,
+                      saved: Option<&Path>,
+                      label: &str|
+         -> Result<Option<PathBuf>> {
+            if let Some(path) = selected {
+                let path = Registry::storage_directory(&path)?;
+                return Ok(saved
+                    .and_then(|old| Registry::storage_directory(old).ok())
+                    .filter(|old| *old == path)
+                    .is_none()
+                    .then_some(path));
+            }
+            if let Some(old) = saved
+                && Registry::storage_directory(old).is_err()
+            {
+                if let Some(path) = &testing
+                    && (retained_at(path, old)
+                        || explicitly_selected && Some(old) == expected_testing)
+                {
+                    return Ok(Some(path.clone()));
+                }
+                ensure!(
+                    approved.is_none(),
+                    "Recover {label} and review a fresh plan"
+                );
+                return Ok(Some(selection(label)?));
+            }
+            Ok(None)
+        };
+        development = repair(
+            development,
+            config.development_root.as_deref(),
+            "Development tool storage",
+        )?;
+        managed = repair(
+            managed,
+            config.managed_root.as_deref(),
+            "Managed tool storage",
+        )?;
+        existing = repair(
+            existing,
+            config.existing_root.as_deref(),
+            "Legacy tool storage",
+        )?;
+        let testing = testing.filter(|path| {
+            config
                 .testing_root
                 .as_deref()
-                .and_then(|path| directory(path).ok())
+                .and_then(|old| Registry::storage_directory(old).ok())
                 .as_ref()
-                != Some(&testing)
-        {
+                != Some(path)
+                && (explicitly_selected
+                    || config.managed_root.is_none()
+                    || config.testing_root.is_some())
+        });
+        if testing.is_some() || development.is_some() || managed.is_some() || existing.is_some() {
+            ensure!(
+                approved.is_none(),
+                "Storage changed. Review a fresh plan before submitting"
+            );
             checked(crate::call(
                 &root,
-                &Request::new(Action::Storage {
-                    development_root: None,
-                    testing_root: Some(testing),
+                &Request::new(Action::ConfigureStorage {
+                    development_root: development,
+                    testing_root: testing,
+                    managed_root: managed,
+                    existing_root: existing,
                 }),
                 true,
             )?)?;
         }
         write_json(&selection_path, &workspace)?;
+        let configured = Registry::open(root.clone())?;
+        if !configured.git_available() && approved.is_none() && io::stdin().is_terminal() {
+            bootstrap_git(&root, offline)?;
+        }
+        ensure!(
+            configured.git_available(),
+            "Provide verified Git before workspace discovery"
+        );
     }
     let review = |page| {
         checked(crate::preview_request(Request::new(Action::Workspace {
@@ -368,4 +459,14 @@ pub fn run(args: &[String]) -> Result<()> {
         "Workspace has unresolved requirements or incomplete jobs"
     );
     Ok(())
+}
+
+fn retained_at(path: &Path, old: &Path) -> bool {
+    read_json::<Value>(&Registry::platform_store(path).join("storage.json")).is_ok_and(|marker| {
+        marker.is_some_and(|record| {
+            let old = crate::store::display_path(old);
+            record["schema"] == 1
+                && (record["testing_root"] == old || record["previous_testing_root"] == old)
+        })
+    })
 }

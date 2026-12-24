@@ -21,7 +21,7 @@ while (($#)); do
         --auto) auto=true; shift ;;
         --preview) preview=true; options+=("$1"); shift ;;
         --offline) offline=true; options+=("$1"); shift ;;
-        --workspace-root|--testing-root|--repository|--preview-id|--root|--prebuilt|--sha256)
+        --workspace-root|--testing-root|--development-root|--managed-root|--existing-root|--repository|--preview-id|--root|--prebuilt|--sha256)
             (($# >= 2)) || fail "Missing value for $1"
             case $1 in
                 --root) root=$2 ;;
@@ -53,7 +53,6 @@ if $preview; then
     exec "$client" "${options[@]}"
 fi
 
-[[ -x /usr/bin/git ]] || fail "Ask the owner to provision Git using Ubuntu's package manager."
 mkdir -p -- "$root/bootstrap"
 [[ $(stat -c %u -- "$root") == "$(id -u)" ]] || fail "The Toolchains state directory must belong to the current user."
 exec 9>"$root/bootstrap.lock"
@@ -129,9 +128,11 @@ if [[ -n ${kind:-} ]]; then
     [[ $(hash_file "$stage/verified-client") == "$digest" ]] || fail "Client bytes changed during installation."
     mv -fT -- "$stage/verified-client" "$install_path/cirnet-toolchains"
     client="$install_path/cirnet-toolchains"
+    "$client" --bootstrap-ready 9>&- || fail "Replacement service is not ready. Previous client selection retained."
     printf '{\n "schema": 1,\n "kind": "%s",\n "sha256": "%s",\n "source_sha256": "%s"\n}\n' \
         "$kind" "$digest" "$source_hash" > "$stage/selection"
     mv -fT -- "$stage/selection" "$selection"
 fi
 flock -u 9
+exec 9>&-
 "$client" "${options[@]}" --configure
