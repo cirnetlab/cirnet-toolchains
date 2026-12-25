@@ -25,8 +25,8 @@ if ($IsWindows -and $Stage -in 'Checks','Build','Smoke') {
     Require (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) 'Windows verification requires a non-administrator account.'
 }
 if ($Stage -eq 'Host') {
-    Require ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'X64' -and
-        [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -eq 'X64') 'BLOCKED: a native x64 host and shell are required.'
+    Require ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq $(if ($IsMacOS) { 'Arm64' } else { 'X64' }) -and
+        [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -eq [Runtime.InteropServices.RuntimeInformation]::OSArchitecture) 'BLOCKED: the host and shell must use the matrix architecture.'
     Require ($env:RUNNER_ENVIRONMENT -ceq 'github-hosted') 'BLOCKED: use an ephemeral GitHub-hosted runner.'
     $details = [ordered]@{
         target = $env:CI_TARGET
@@ -59,6 +59,20 @@ if ($Stage -eq 'Host') {
         Require ($sdk.Count -gt 0) 'BLOCKED: missing x64 Windows SDK headers or import libraries.'
         $details.msvc = $compiler.VersionInfo.FileVersion
         $details.windows_sdk = $sdk
+    } elseif ($IsMacOS) {
+        Require ($env:CI_TARGET -ceq 'aarch64-apple-darwin' -and
+            (& /usr/bin/uname -m) -ceq 'arm64') 'BLOCKED: expected native macOS ARM64.'
+        $uid = & /usr/bin/id -u
+        Require ($uid -match '^[1-9][0-9]*$') 'BLOCKED: macOS verification requires a non-root user.'
+        $version = & /usr/bin/sw_vers -productVersion
+        Require ($version -match '^26\.') 'BLOCKED: expected the pinned macOS 26 runner.'
+        $details.os = 'macOS ' + $version
+        $details.uid = [int]$uid
+        $details.developer = Invoke-Logged 'xcode-select' '/usr/bin/xcode-select' @('-p')
+        $clang = Invoke-Logged 'xcrun-clang' '/usr/bin/xcrun' @('--find','clang') | Select-Object -Last 1
+        Require ([IO.Path]::IsPathFullyQualified($clang)) 'BLOCKED: Apple Clang requires Xcode or Xcode Command Line Tools.'
+        $details.compiler = Invoke-Logged 'apple-clang' $clang @('--version') | Select-Object -First 1
+        Require ($details.compiler -like 'Apple clang version *') 'BLOCKED: expected Apple Clang.'
     } else {
         Require ($IsLinux -and $env:CI_TARGET -ceq 'x86_64-unknown-linux-gnu') 'BLOCKED: expected native Linux x64.'
         $os = Get-Content /etc/os-release
@@ -101,7 +115,9 @@ $testing = if ($env:CI_TESTING_ROOT) { $env:CI_TESTING_ROOT } else { Join-Path $
 $cliManifest = Join-Path $cli 'Cargo.toml'
 switch ($Stage) {
     'Fetch' {
-        foreach ($input in @(@($root, $env:CIRNET_TOOLCHAINS_BUILD_REVISION), @($cli, $env:CLI_REVISION), @($testing, $env:TESTING_REVISION))) {
+        $inputs = @(@($root, $env:CIRNET_TOOLCHAINS_BUILD_REVISION), @($cli, $env:CLI_REVISION))
+        if (!$IsMacOS) { $inputs += ,@($testing, $env:TESTING_REVISION) }
+        foreach ($input in $inputs) {
             $revision = & git -C $input[0] rev-parse HEAD
             Require ($LASTEXITCODE -eq 0 -and $revision -ceq $input[1]) "Checkout does not match pinned revision $($input[1])."
         }
@@ -114,6 +130,7 @@ switch ($Stage) {
         Invoke-Logged 'tests' 'cargo' @('test','--locked','--offline','--all-features')
         $summary = Get-Content (Join-Path $logs 'tests.log') -Raw
         $nativeTest = if ($IsWindows) { 'provider_timeout_cancellation_and_exit_reap_the_process_tree' }
+            elseif ($IsMacOS) { 'provider_control_loss_terminates_the_process_group' }
             else { 'provider_control_loss_reaps_a_detached_descendant' }
         Require ($summary -match "(?m)^test [^\r\n]*$nativeTest \.\.\. ok" -and
             $summary -notmatch '\b[1-9][0-9]* ignored\b') 'A mandatory native test was not run, or a test was ignored.'
@@ -123,6 +140,11 @@ switch ($Stage) {
         Invoke-Logged 'release-cli' 'cargo' @('build','--locked','--offline','--release','--manifest-path',$cliManifest)
     }
     'Smoke' {
+        $name = if ($IsWindows) { 'cirnet-toolchains.exe' } else { 'cirnet-toolchains' }
+        $binary = Join-Path $env:CARGO_TARGET_DIR "release/$name"
+        $digest = (Get-FileHash -LiteralPath $binary).Hash.ToLowerInvariant()
         & "$PSScriptRoot/smoke.ps1" -Testing $testing -Logs $logs
+        Require ((Get-FileHash -LiteralPath $binary).Hash -ieq $digest) 'Toolchains binary changed during smoke verification.'
+        $digest | Set-Content (Join-Path $logs 'verified-toolchains-binary.sha256')
     }
 }

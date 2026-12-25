@@ -8,6 +8,14 @@ Windows x64 and Ubuntu 26.04 LTS x64 are the officially accepted production plat
 
 The Linux bootstrap continues to accept Ubuntu 24.04 LTS x64 for compatibility. Production support for Ubuntu 24.04 remains unverified.
 
+## macOS ARM64 candidate
+
+On Apple Silicon, use a native ARM64 shell and run `bash ./setup.sh --auto`. Source builds require Apple Clang from Xcode or Xcode Command Line Tools. Toolchains discovers Apple developer tools through `xcrun`. The macOS catalog pins Node.js, Go, CMake and Rustup artifacts. Tools without a catalog package require a compatible installation or a reviewed provider.
+
+The default state root is `~/Library/Application Support/CIRNETLAB/Toolchains/macos-arm64`. Set `CIRNET_TOOLCHAINS_ROOT` to override it. Testing tools use `.cirnet-toolchains/macos-arm64` under the selected testing directory. The service authenticates Unix socket peers by UID and checks the executable for the kernel-reported PID. Darwin supervises providers in their process group and signals the group on timeout, cancellation or service interruption. Providers on macOS must keep descendants in the assigned group.
+
+The `macos-26` CI job uses a native ARM64 host and shell and requires neither privileged installation nor a CIRNET Testing checkout. It verifies bootstrap, IPC, workspace setup, repair, update, offline reuse, recovery and managed execution with the pinned CLI. **Cross-Platform CI Verified** requires passing native gates and verified artifacts on all three platforms for the same candidate revisions. Production acceptance is separate and Windows VM and real-world macOS acceptance remain deferred.
+
 ## Automatic workspace setup
 
 Run setup from the Toolchains checkout as a standard user.

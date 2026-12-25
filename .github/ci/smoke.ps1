@@ -151,6 +151,17 @@ try {
 
     $cliVersion = Call-Smoke 'cli-managed-exec' $cnl @('tools','exec','--repository',$fixture,'--','cmake','--version')
     Assert-Smoke (($cliVersion -join ' ') -match [regex]::Escape($cmakeVersion)) 'CLI did not execute the resolved CMake.'
+    $cliDigest = (Get-FileHash -LiteralPath $cnl).Hash.ToLowerInvariant()
+    $cliDigest | Set-Content (Join-Path $Logs 'verified-cli-binary.sha256')
+    if ($IsMacOS) {
+        $apple = Send-Request @{action = 'resolve'; repository = $fixture; additional_tools = @('cxx')} 'apple-clang-resolution'
+        $cxx = @($apple.tools | Where-Object tool -ceq 'cxx')
+        Assert-Smoke (!$apple.missing.Count -and $cxx.Count -eq 1) 'Apple Clang resolution did not succeed.'
+        $clang = Call-Smoke 'cli-managed-apple-clang' $cnl @('tools','exec','--repository',$fixture,'--tool','cxx','--','cxx','--version')
+        Assert-Smoke (($clang -join ' ') -match 'Apple clang version') 'Managed execution did not invoke Apple Clang.'
+        'NOT_RUN: CIRNET Testing macOS integration is deferred.' | Set-Content (Join-Path $Logs 'testing-platform.log')
+        return
+    }
     $resolved = Send-Request @{action = 'resolve'; repository = $Testing; revision = $env:TESTING_REVISION; verification = $true} 'testing-resolution'
     Assert-Smoke (!$resolved.missing.Count) "Testing requirements missing: $($resolved.missing.Keys -join ', ')"
     if ($IsWindows) {

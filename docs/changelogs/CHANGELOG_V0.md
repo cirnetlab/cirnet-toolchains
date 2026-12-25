@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- Add a macOS ARM64 candidate with Apple developer tool discovery, verified bootstrap and catalog inputs, Unix service support, and a native CI lane for pinned CLI integration.
+
 - Group Rust source by client, resolution, provisioning, and service responsibilities while preserving the public API and IPC protocol.
 
 - Establish Windows x64 and Ubuntu 26.04 LTS x64 as the production acceptance platforms. Retain Ubuntu 24.04 LTS x64 bootstrap compatibility with production support unverified.

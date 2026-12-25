@@ -36,9 +36,9 @@ fn run() -> Result<()> {
         [arg] if arg == "__provider-worker" => cirnet_toolchains::provider_worker(),
         #[cfg(windows)]
         [arg] if arg == "__probe-worker" => std::process::exit(cirnet_toolchains::probe_worker()?),
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         [arg, child, locks @ ..] if arg == "__provider-worker" => {
-            cirnet_toolchains::linux_worker::supervise(child, locks)
+            cirnet_toolchains::unix_worker::supervise(child, locks)
         }
         [arg] if arg == "request" => request(false, false),
         [arg, flag] if arg == "request" && flag == "--start" => request(true, false),

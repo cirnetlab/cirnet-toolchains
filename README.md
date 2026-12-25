@@ -11,6 +11,7 @@ Windows x64 and Ubuntu 26.04 LTS x64 are the officially accepted production plat
 | Platform | Prerequisites |
 | --- | --- |
 | Windows x64 | Windows PowerShell 5.1 or later. Install Visual Studio 2022 or 2026 C++ Build Tools (MSVC x64) and the Windows SDK if you build from source or compile C++. |
+| macOS ARM64 (cross-platform candidate) | Native Apple Silicon and Bash. Source builds use Apple Clang from Xcode or Xcode Command Line Tools. |
 | Ubuntu 26.04 LTS x64 | Bash. Install the compiler and system libraries required for source builds. See the [Linux setup guide](docs/en/index.md#automatic-workspace-setup). |
 
 Run setup as a standard user. You can bootstrap without installing Rust first if you have a prebuilt client that you independently verified against its SHA-256 checksum. Project builds still require their own system prerequisites.
@@ -39,7 +40,7 @@ Open a terminal at the root of the `cirnet-toolchains` checkout.
 .\Setup.ps1 -Auto
 ```
 
-**Ubuntu (Bash)**
+**Ubuntu and macOS (Bash)**
 
 ```bash
 bash ./setup.sh --auto

@@ -8,6 +8,14 @@ Windows x64 và Ubuntu 26.04 LTS x64 là hai nền tảng được nghiệm thu 
 
 Bootstrap Linux vẫn chấp nhận Ubuntu 24.04 LTS x64 để duy trì khả năng tương thích. Khả năng vận hành trên Ubuntu 24.04 chưa được xác minh.
 
+## Ứng viên macOS ARM64
+
+Trên Apple Silicon, dùng shell ARM64 native và chạy `bash ./setup.sh --auto`. Build từ mã nguồn cần Apple Clang từ Xcode hoặc Xcode Command Line Tools. Toolchains dùng `xcrun` để tìm công cụ phát triển của Apple. Danh mục macOS ghim các gói Node.js, Go, CMake và Rustup. Công cụ ngoài danh mục cần bản cài tương thích hoặc nguồn cấp phát đã rà soát.
+
+Thư mục trạng thái mặc định là `~/Library/Application Support/CIRNETLAB/Toolchains/macos-arm64`. Dùng `CIRNET_TOOLCHAINS_ROOT` để chọn vị trí khác. Công cụ kiểm thử nằm trong `.cirnet-toolchains/macos-arm64` của kho đã chọn. Dịch vụ xác thực UID của tiến trình kết nối Unix socket và kiểm tra tệp thực thi qua PID do hệ điều hành cung cấp. Darwin giám sát tiến trình theo nhóm và gửi tín hiệu kết thúc khi quá thời gian, bị hủy hoặc dịch vụ gián đoạn. Tiến trình con của nhà cung cấp trên macOS phải ở trong nhóm được cấp.
+
+Job `macos-26` chạy trên máy và shell ARM64 native, không cài đặt bằng quyền quản trị và không cần checkout CIRNET Testing. Job kiểm tra bootstrap, IPC, thiết lập workspace, sửa chữa, cập nhật, tái sử dụng offline, khôi phục và thực thi managed với CLI đã ghim. **Cross-Platform CI Verified** yêu cầu CI và gói phát hành của cả ba nền tảng đều đạt cho cùng các revision ứng viên. Nghiệm thu vận hành là quyết định riêng. Nghiệm thu Windows trên VM và macOS trong môi trường thực tế được hoãn.
+
 ## Thiết lập workspace tự động
 
 Chạy lệnh từ checkout Toolchains bằng tài khoản người dùng tiêu chuẩn.

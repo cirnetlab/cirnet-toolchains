@@ -40,6 +40,31 @@ fn endpoint(root: &Root) -> PathBuf {
     PathBuf::from(format!("/tmp/cirnet-{}-{key}", uid())).join("service.sock")
 }
 
+#[cfg(target_os = "linux")]
+fn peer_executable(pid: libc::pid_t) -> Result<(PathBuf, impl FnOnce() -> io::Result<PathBuf>)> {
+    let path = PathBuf::from(format!("/proc/{pid}/exe"));
+    Ok((path.clone(), move || fs::read_link(path)))
+}
+
+#[cfg(target_os = "macos")]
+fn peer_executable(pid: libc::pid_t) -> Result<(PathBuf, impl FnOnce() -> io::Result<PathBuf>)> {
+    use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
+    ensure!(pid > 0, "Invalid Toolchains peer PID");
+    let mut buffer = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // The kernel writes the authenticated peer's executable path into this buffer.
+    let size = unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
+    ensure!(
+        size > 0,
+        "Cannot inspect Toolchains peer executable: {}",
+        io::Error::last_os_error()
+    );
+    let path = PathBuf::from(OsStr::from_bytes(
+        std::ffi::CStr::from_bytes_until_nul(&buffer)?.to_bytes(),
+    ));
+    let path = Root::local_path(&path)?;
+    Ok((path.clone(), move || Ok(path)))
+}
+
 fn check_directory(path: &Path) -> Result<()> {
     let info = fs::symlink_metadata(path)?;
     ensure!(
@@ -196,7 +221,7 @@ pub fn call(root: &Root, request: &Request, start: bool) -> Result<Reply> {
                         "Unexpected Toolchains service owner"
                     );
                     let pid = credentials.pid().context("Toolchains peer has no PID")?;
-                    let peer = PathBuf::from(format!("/proc/{pid}/exe"));
+                    let (peer, reported_path) = peer_executable(pid)?;
                     let actual = file_digest(&peer)?;
                     if actual == expected || matches!(request.action, Action::Stop {}) {
                         return exchange(&mut stream, request).await;
@@ -205,7 +230,7 @@ pub fn call(root: &Root, request: &Request, start: bool) -> Result<Reply> {
                         let mut reply = exchange(&mut stream, request).await?;
                         if let Some(status) = &mut reply.result {
                             status["client_matches_service"] = false.into();
-                            status["peer_executable"] = serde_json::to_value(fs::read_link(peer)?)?;
+                            status["peer_executable"] = serde_json::to_value(reported_path()?)?;
                             status["peer_sha256"] = actual.into();
                         }
                         return Ok(reply);

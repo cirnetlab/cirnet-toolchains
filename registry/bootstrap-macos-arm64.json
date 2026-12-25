@@ -1,0 +1,9 @@
+{
+  "schema": 1,
+  "rust_version": "1.99.1",
+  "rustup": {
+    "version": "1.29.0",
+    "url": "https://static.rust-lang.org/rustup/archive/1.29.0/aarch64-apple-darwin/rustup-init",
+    "sha256": "aeb4105778ca1bd3c6b0e75768f581c656633cd51368fa61289b6a71696ac7e1"
+  }
+}

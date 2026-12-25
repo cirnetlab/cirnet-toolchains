@@ -281,7 +281,7 @@ pub fn run(args: &[String]) -> Result<()> {
                 "Recover the selected testing storage and review a fresh plan"
             );
             testing = Some(selection("Relocated testing storage")?);
-        } else if testing.is_none() && cfg!(target_os = "linux") {
+        } else if testing.is_none() && cfg!(unix) {
             let parent = workspace
                 .parent()
                 .context("Select a workspace below the filesystem root")?;

@@ -22,14 +22,24 @@ name = "cirnet-toolchains" + (".exe" if target == "x86_64-pc-windows-msvc" else 
 binary = Path(os.environ["CARGO_TARGET_DIR"]) / "release" / name
 binary_bytes = binary.read_bytes()
 binary_digest = hashlib.sha256(binary_bytes).hexdigest()
+verified_digest = (logs / "verified-toolchains-binary.sha256").read_text(encoding="utf-8").strip()
+if binary_digest != verified_digest:
+    raise SystemExit("Toolchains executable bytes differ from the smoke test.")
 if target == "x86_64-pc-windows-msvc":
-    verified_digest = (logs / "verified-windows-binary.sha256").read_text(encoding="utf-8").strip()
-    if binary_digest != verified_digest:
-        raise SystemExit("Windows executable bytes differ from the standard-user smoke test.")
     identity = json.loads((logs / "binary-identity.log").read_text(encoding="utf-8"))
 else:
     identity = json.loads(subprocess.check_output([binary, "--identity"]))
-if identity["revision"] != revision or identity["protocol"] != 1:
+platforms = {
+    "x86_64-pc-windows-msvc": "windows-x64",
+    "x86_64-unknown-linux-gnu": "linux-x64",
+    "aarch64-apple-darwin": "macos-arm64",
+}
+if (
+    identity["revision"] != revision
+    or identity["protocol"] != 1
+    or identity["platform"] != platforms[target]
+    or identity != json.loads((logs / "binary-identity.log").read_text(encoding="utf-8"))
+):
     raise SystemExit("Release binary identity does not match the verified source and protocol.")
 
 output.mkdir(exist_ok=True)
@@ -44,6 +54,11 @@ with ZipFile(archive, "w") as bundle:
         member.external_attr = (stat.S_IFREG | mode) << 16
         bundle.writestr(member, data, compress_type=ZIP_DEFLATED, compresslevel=9)
 
+cli_name = "cnl.exe" if target == "x86_64-pc-windows-msvc" else "cnl"
+cli_digest = hashlib.sha256(binary.with_name(cli_name).read_bytes()).hexdigest()
+if cli_digest != (logs / "verified-cli-binary.sha256").read_text(encoding="utf-8").strip():
+    raise SystemExit("CLI executable bytes differ from the smoke test.")
+
 metadata = {
     "schema": 1,
     "source_revision": revision,
@@ -54,12 +69,20 @@ metadata = {
     "target": target,
     "client_identity": identity,
     "executable": {"name": name, "sha256": binary_digest},
-    "consumers": {"cli": os.environ["CLI_REVISION"], "testing": os.environ["TESTING_REVISION"]},
+    "consumers": {
+        "cli": os.environ["CLI_REVISION"],
+        "cli_executable_sha256": cli_digest,
+        "testing": os.environ["TESTING_REVISION"] if target != "aarch64-apple-darwin" else None,
+    },
     "environment": json.loads((logs / "environment.json").read_text(encoding="utf-8")),
     "verification": results,
 }
 record = output / "verification.json"
 record.write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
+with ZipFile(archive) as bundle:
+    if bundle.testzip() is not None or hashlib.sha256(bundle.read(name)).hexdigest() != binary_digest:
+        raise SystemExit("Packaged executable failed integrity verification.")
+
 (output / "SHA256SUMS").write_text(
     "".join(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n" for path in (archive, record)),
     encoding="utf-8",

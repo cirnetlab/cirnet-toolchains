@@ -1,4 +1,4 @@
-#![cfg(target_os = "linux")]
+#![cfg(unix)]
 
 use std::{
     fs,
@@ -14,8 +14,19 @@ use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+#[cfg(target_os = "linux")]
 #[test]
 fn provider_control_loss_reaps_a_detached_descendant() -> Result<()> {
+    control_loss("/usr/bin/setsid /bin/sh -c 'echo $$ > descendant; exec sleep 20' & wait")
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn provider_control_loss_terminates_the_process_group() -> Result<()> {
+    control_loss("/bin/sh -c 'echo $$ > descendant; exec sleep 20' & wait")
+}
+
+fn control_loss(script: &str) -> Result<()> {
     // SAFETY: geteuid makes no changes to the process.
     if unsafe { libc::geteuid() } == 0 {
         eprintln!("Run the provider lifecycle fixture as a standard user");
@@ -42,8 +53,8 @@ fn provider_control_loss_reaps_a_detached_descendant() -> Result<()> {
     let invocation = json!({
         "program": "/bin/sh",
         "directory": directory.path(),
-        "arguments": ["-c", "/usr/bin/setsid /bin/sh -c 'echo $$ > descendant; exec /usr/bin/sleep 20' & wait"],
-        "environment": [],
+        "arguments": ["-c", script],
+        "environment": [("PATH", "/usr/bin:/bin")],
     });
     let mut control = supervisor
         .stdin
@@ -76,10 +87,7 @@ fn provider_control_loss_reaps_a_detached_descendant() -> Result<()> {
         "Provider supervisor failed"
     );
     next_service.try_lock()?;
-    ensure!(
-        !Path::new(&format!("/proc/{descendant}")).exists(),
-        "Detached provider survived control loss"
-    );
+    assert_process_gone(descendant)?;
     Ok(())
 }
 
@@ -93,7 +101,7 @@ fn provider_rejects_oversized_output_and_bounds_its_log() -> Result<()> {
     for (script, expected_success) in [
         ("head -c 1048576 /dev/zero", true),
         ("head -c 1048576 /dev/zero; printf x >&2", false),
-        ("head -c 1048577 /dev/zero; exec /usr/bin/sleep 20", false),
+        ("head -c 1048577 /dev/zero; exec sleep 20", false),
     ] {
         let (status, bytes, report) = capture(directory.path(), script, Some((limit, true)))?;
         assert_eq!(status.success(), expected_success, "{report}");
@@ -223,23 +231,44 @@ fn worker_checks_short_output_and_preserves_metadata_exit_status() -> Result<()>
 }
 
 #[test]
-fn completed_probe_reaps_detached_children() -> Result<()> {
+fn completed_probe_terminates_leftover_children() -> Result<()> {
     if unsafe { libc::geteuid() } == 0 {
         return Ok(());
     }
     let directory = tempfile::tempdir()?;
-    let (status, bytes, report) = capture(
-        directory.path(),
-        "/usr/bin/setsid /bin/sh -c 'echo $$ > descendant; exec /usr/bin/sleep 20' &          until test -s descendant; do /usr/bin/sleep 0.01; done; printf done",
-        Some((4, true)),
-    )?;
+    let launch = if cfg!(target_os = "linux") {
+        "/usr/bin/setsid "
+    } else {
+        ""
+    };
+    let script = format!(
+        "{launch}/bin/sh -c 'echo $$ > descendant; exec sleep 20' & until test -s descendant; do sleep 0.01; done; printf done"
+    );
+    let (status, bytes, report) = capture(directory.path(), &script, Some((4, true)))?;
     assert!(status.success(), "{report}");
     assert_eq!(bytes, b"done");
     let pid: u32 = fs::read_to_string(directory.path().join("descendant"))?
         .trim()
         .parse()?;
-    assert!(!Path::new(&format!("/proc/{pid}")).exists());
+    assert_process_gone(pid)?;
     Ok(())
+}
+
+fn assert_process_gone(pid: u32) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        // Signal zero checks for the presence of this fixture PID without signalling it.
+        if unsafe { libc::kill(pid as libc::pid_t, 0) } == -1
+            && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+        {
+            return Ok(());
+        }
+        ensure!(
+            Instant::now() < deadline,
+            "Provider descendant {pid} survived cleanup"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn supervisor() -> Command {

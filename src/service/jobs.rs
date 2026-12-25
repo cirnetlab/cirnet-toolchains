@@ -21,8 +21,8 @@ use super::{
     },
     transport,
 };
-#[cfg(target_os = "linux")]
-use crate::provisioning::linux_worker;
+#[cfg(unix)]
+use crate::provisioning::unix_worker;
 use crate::{
     provisioning::provision::{self, Plan},
     resolution::registry::{
@@ -202,8 +202,8 @@ pub(crate) struct Manager {
 
 impl Manager {
     pub fn open(root: Root) -> Result<Arc<Self>> {
-        #[cfg(target_os = "linux")]
-        let _provider = linux_worker::recovery_lock(&root)?;
+        #[cfg(unix)]
+        let _provider = unix_worker::recovery_lock(&root)?;
         let dir = root.path().join("jobs");
         fs::create_dir_all(&dir)?;
         ensure!(dir.canonicalize()? == dir, "Job journal must not redirect");
@@ -877,7 +877,7 @@ impl Manager {
         job: &Job,
         stop: &Arc<AtomicBool>,
     ) -> Result<(Environment, BTreeMap<String, String>)> {
-        #[cfg(all(any(windows, target_os = "linux"), not(test)))]
+        #[cfg(all(any(windows, unix), not(test)))]
         let _probe_cancellation = crate::store::ProbeCancellation::bind(Arc::clone(stop));
         let registry = self.registry()?;
         if job.workspace_review.is_some() {
@@ -891,16 +891,16 @@ impl Manager {
         } else {
             Some(registry.lock_managed()?)
         };
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let _install_lock = _install_lock
             .map(|mut locks| {
-                locks.push(linux_worker::recovery_lock(&self.root)?);
+                locks.push(unix_worker::recovery_lock(&self.root)?);
                 Ok::<_, anyhow::Error>(locks)
             })
             .transpose()?;
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         let _worker_locks =
-            linux_worker::InstallLocks::borrow(_install_lock.as_deref().unwrap_or_default());
+            unix_worker::InstallLocks::borrow(_install_lock.as_deref().unwrap_or_default());
         let plan = provision::preview(&registry, &job.profile, job.operation, job.offline)?;
         if let Some(review) = &job.workspace_review {
             ensure!(

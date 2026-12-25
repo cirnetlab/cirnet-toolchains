@@ -18,7 +18,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 const INPUT_LIMIT: usize = 128 * 1024;
@@ -281,6 +281,7 @@ pub fn supervise(parent: &str, locks: &[String]) -> Result<()> {
     if unsafe { libc::getppid() } != parent {
         return Ok(());
     }
+    #[cfg(target_os = "linux")]
     ensure!(
         unsafe { libc::prctl(libc::PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) } == 0,
         "Could not contain provider descendants"
@@ -350,6 +351,7 @@ pub fn supervise(parent: &str, locks: &[String]) -> Result<()> {
         watcher.store(true, Ordering::Release);
     });
     // Open the descendant list before spawning. Keep it available during cleanup.
+    #[cfg(target_os = "linux")]
     let mut children = File::open(format!("/proc/self/task/{}/children", std::process::id()))
         .context("Open Linux provider descendants")?;
     let mut child = command.spawn()?;
@@ -363,12 +365,26 @@ pub fn supervise(parent: &str, locks: &[String]) -> Result<()> {
         &mut output,
         &mut remaining,
     );
-    if !matches!(outcome, Ok(Some(_))) {
+    #[cfg(target_os = "linux")]
+    let signal_group = !matches!(outcome, Ok(ChildOutcome::Exited(_)));
+    #[cfg(target_os = "macos")]
+    let signal_group = true;
+    if signal_group {
         // SAFETY: The leader has not been reaped, so this group still belongs to the worker.
         unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
     }
+    #[cfg(target_os = "linux")]
     reap_descendants(&mut children)?;
-    if let Some(status) = outcome? {
+    #[cfg(target_os = "macos")]
+    let status = child.wait()?;
+    let status = match outcome? {
+        ChildOutcome::Disconnected => return Ok(()),
+        #[cfg(target_os = "linux")]
+        ChildOutcome::Exited(status) => status,
+        #[cfg(target_os = "macos")]
+        ChildOutcome::Exited => status,
+    };
+    {
         // The process can exit between the last pipe read and its status check.
         drain_output(&mut reader, &mut output, &mut remaining)?;
         output.flush()?;
@@ -381,20 +397,34 @@ pub fn supervise(parent: &str, locks: &[String]) -> Result<()> {
     Ok(())
 }
 
+enum ChildOutcome {
+    Disconnected,
+    #[cfg(target_os = "linux")]
+    Exited(ExitStatus),
+    #[cfg(target_os = "macos")]
+    Exited,
+}
+
 fn watch_child(
     child: &mut Child,
     disconnected: &AtomicBool,
     reader: &mut impl Read,
     output: &mut impl Write,
     remaining: &mut usize,
-) -> Result<Option<ExitStatus>> {
+) -> Result<ChildOutcome> {
     loop {
         if disconnected.load(Ordering::Acquire) {
-            return Ok(None);
+            return Ok(ChildOutcome::Disconnected);
         }
         drain_output(reader, output, remaining)?;
+        #[cfg(target_os = "linux")]
         if let Some(status) = child.try_wait()? {
-            return Ok(Some(status));
+            return Ok(ChildOutcome::Exited(status));
+        }
+        #[cfg(target_os = "macos")]
+        if group_leader_exited(child)? {
+            // Unlike try_wait, this leaves the group leader unreaped for cleanup.
+            return Ok(ChildOutcome::Exited);
         }
         thread::sleep(IO_POLL);
     }
@@ -422,6 +452,30 @@ fn drain_output(
     }
 }
 
+#[cfg(target_os = "macos")]
+fn group_leader_exited(child: &Child) -> io::Result<bool> {
+    // WNOWAIT keeps the PID reserved until we signal its process group.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            child.id(),
+            &mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    };
+    if result == 0 {
+        return Ok(unsafe { info.si_pid() } != 0);
+    }
+    let error = io::Error::last_os_error();
+    if error.kind() == io::ErrorKind::Interrupted {
+        Ok(false)
+    } else {
+        Err(error)
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn reap_descendants(children: &mut File) -> Result<()> {
     let mut contents = String::new();
     loop {
@@ -436,7 +490,7 @@ fn reap_descendants(children: &mut File) -> Result<()> {
             match error.raw_os_error() {
                 Some(libc::ECHILD) => return Ok(()),
                 Some(libc::EINTR) => continue,
-                _ => bail!("Could not reap Linux provider descendants: {error}"),
+                _ => anyhow::bail!("Could not reap Linux provider descendants: {error}"),
             }
         }
         contents.clear();

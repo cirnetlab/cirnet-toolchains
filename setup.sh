@@ -4,15 +4,29 @@ export LC_ALL=C
 umask 077
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
-[[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || fail "Use Ubuntu 24.04 or 26.04 LTS x64."
 [[ $(id -u) != 0 ]] || fail "Run Toolchains as an ordinary user."
-grep -Fxq 'ID=ubuntu' /etc/os-release && grep -Eq '^VERSION_ID="(24\.04|26\.04)"$' /etc/os-release ||
-    fail "Use Ubuntu 24.04 or 26.04 LTS x64."
+case "$(uname -s):$(uname -m)" in
+    Linux:x86_64)
+        grep -Fxq 'ID=ubuntu' /etc/os-release && grep -Eq '^VERSION_ID="(24\.04|26\.04)"$' /etc/os-release ||
+            fail "Use Ubuntu 24.04 or 26.04 LTS x64."
+        platform=linux-x64
+        host=x86_64-unknown-linux-gnu
+        ;;
+    Darwin:arm64)
+        platform=macos-arm64
+        host=aarch64-apple-darwin
+        ;;
+    *) fail "Use Ubuntu x64 or native macOS ARM64." ;;
+esac
 
 checkout=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
 data=${XDG_DATA_HOME:-"$HOME/.local/share"}
 [[ $data == /* ]] || data="$HOME/.local/share"
-root=${CIRNET_TOOLCHAINS_ROOT:-"$data/cirnetlab/toolchains/linux-x64"}
+default_root="$data/cirnetlab/toolchains/linux-x64"
+if [[ $platform == macos-arm64 ]]; then
+    default_root="$HOME/Library/Application Support/CIRNETLAB/Toolchains/macos-arm64"
+fi
+root=${CIRNET_TOOLCHAINS_ROOT:-"$default_root"}
 options=(workspace-setup --anchor "$checkout")
 auto=false preview=false offline=false
 prebuilt= expected=
@@ -38,7 +52,20 @@ $auto || fail "Usage: bash ./setup.sh --auto [--preview|--preview-id HASH] [--of
 [[ ! -L $root ]] || fail "The Toolchains state directory must not redirect."
 export CIRNET_TOOLCHAINS_ROOT="$root"
 
-hash_file() { sha256sum -- "$1" | cut -d' ' -f1; }
+hash_stream() {
+    if [[ $platform == macos-arm64 ]]; then /usr/bin/shasum -a 256; else sha256sum; fi
+}
+hash_file() { hash_stream < "$1" | cut -d' ' -f1; }
+if [[ $platform == macos-arm64 ]]; then
+    owner() { /usr/bin/stat -f %u "$1"; }
+    # Perl takes BSD flock on the same open file description inherited from the shell.
+    lock_bootstrap() { /usr/bin/perl -e 'flock(STDIN, 2) or die "Could not acquire bootstrap lock: $!"' <&9; }
+    activate_file() { /usr/bin/perl -e 'rename($ARGV[0], $ARGV[1]) or die "Could not activate client file: $!"' -- "$1" "$2"; }
+else
+    owner() { stat -c %u -- "$1"; }
+    lock_bootstrap() { flock -x 9; }
+    activate_file() { mv -fT -- "$1" "$2"; }
+fi
 selection="$root/client.json"
 client=
 if [[ -f $selection ]]; then
@@ -54,9 +81,10 @@ if $preview; then
 fi
 
 mkdir -p -- "$root/bootstrap"
-[[ $(stat -c %u -- "$root") == "$(id -u)" ]] || fail "The Toolchains state directory must belong to the current user."
+[[ $(owner "$root") == "$(id -u)" ]] || fail "The Toolchains state directory must belong to the current user."
+[[ ! -L "$root/bootstrap.lock" ]] || fail "The bootstrap lock must not redirect."
 exec 9>"$root/bootstrap.lock"
-flock -x 9
+lock_bootstrap
 stage=$(mktemp -d "$root/bootstrap/stage.XXXXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 
@@ -67,13 +95,14 @@ source_digest() (
             size=$(sed 's/\r$//' "$file" | wc -c)
             printf '%s\n%s\n' "$file" "$size"
             sed 's/\r$//' "$file"
-        done | sha256sum | cut -d' ' -f1
+        done | hash_stream | cut -d' ' -f1
 )
 source_hash=$(source_digest)
 compatible() {
     local identity
     identity=$("$1" --identity) || return
-    [[ $identity == *'"protocol":1'* && $identity == *"\"source_sha256\":\"$source_hash\""* &&
+    [[ $identity == *'"protocol":1'* && $identity == *"\"platform\":\"$platform\""* &&
+       $identity == *"\"source_sha256\":\"$source_hash\""* &&
        $identity == *'"workspace_preview"'* && $identity == *'"tiered_storage"'* &&
        $identity == *'"generation_repair"'* && $identity == *'"automatic_workspace"'* ]]
 }
@@ -91,14 +120,18 @@ if [[ -n $prebuilt || -n $expected ]]; then
     client="$stage/client"
     kind=prebuilt
 elif [[ -z $client ]] || ! compatible "$client"; then
-    [[ -x /usr/bin/cc ]] || fail "Ask the owner to provision build-essential, or supply a verified prebuilt client."
-    pin="$checkout/registry/bootstrap-linux-x64.json"
+    if [[ $platform == macos-arm64 ]]; then
+        /usr/bin/xcode-select -p >/dev/null 2>&1 && /usr/bin/xcrun --find clang >/dev/null 2>&1 ||
+            fail "Install Xcode Command Line Tools or supply a verified prebuilt client."
+    else
+        [[ -x /usr/bin/cc ]] || fail "Ask the owner to provision build-essential, or supply a verified prebuilt client."
+    fi
+    pin="$checkout/registry/bootstrap-$platform.json"
     version=$(sed -nE 's/.*"rust_version": "([0-9.]+)".*/\1/p' "$pin")
     url=$(sed -nE 's/.*"url": "(https:[^"]+)".*/\1/p' "$pin")
     sha=$(sed -nE 's/.*"sha256": "([a-f0-9]{64})".*/\1/p' "$pin")
     [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $url == https://static.rust-lang.org/* && $sha =~ ^[a-f0-9]{64}$ ]] ||
-        fail "Invalid Linux bootstrap registry."
-    host=x86_64-unknown-linux-gnu
+        fail "Invalid bootstrap registry for this platform."
     cargo="$root/bootstrap/rustup/toolchains/$version-$host/bin/cargo"
     if [[ ! -x $cargo ]]; then
         cargo=$(command -v cargo || true)
@@ -126,13 +159,13 @@ if [[ -n ${kind:-} ]]; then
     mkdir -p -- "$install_path"
     install -m 700 -- "$client" "$stage/verified-client"
     [[ $(hash_file "$stage/verified-client") == "$digest" ]] || fail "Client bytes changed during installation."
-    mv -fT -- "$stage/verified-client" "$install_path/cirnet-toolchains"
+    activate_file "$stage/verified-client" "$install_path/cirnet-toolchains"
     client="$install_path/cirnet-toolchains"
     "$client" --bootstrap-ready 9>&- || fail "Replacement service is not ready. Previous client selection retained."
     printf '{\n "schema": 1,\n "kind": "%s",\n "sha256": "%s",\n "source_sha256": "%s"\n}\n' \
         "$kind" "$digest" "$source_hash" > "$stage/selection"
-    mv -fT -- "$stage/selection" "$selection"
+    activate_file "$stage/selection" "$selection"
 fi
-flock -u 9
+if [[ $platform == linux-x64 ]]; then flock -u 9; fi
 exec 9>&-
 "$client" "${options[@]}" --configure

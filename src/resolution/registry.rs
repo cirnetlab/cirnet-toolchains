@@ -384,8 +384,10 @@ impl Environment {
         {
             paths.extend([root.join("System32"), root]);
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         paths.extend([PathBuf::from("/usr/bin"), PathBuf::from("/bin")]);
+        #[cfg(target_os = "macos")]
+        paths.extend([PathBuf::from("/usr/sbin"), PathBuf::from("/sbin")]);
         command
             .env("PATH", env::join_paths(paths)?)
             .envs(&self.variables);
@@ -641,7 +643,7 @@ impl Registry {
         if cfg!(windows) {
             path
         } else {
-            path.join("linux-x64")
+            path.join(crate::PLATFORM)
         }
     }
 
@@ -655,8 +657,17 @@ impl Registry {
             catalog.tools.get_mut("python").unwrap().executable = "python3".into();
             catalog.tools.get_mut("cxx").unwrap().depends = vec!["make".into()];
         }
+        #[cfg(target_os = "macos")]
+        {
+            catalog.tools.get_mut("python").unwrap().executable = "python3".into();
+            let compiler = catalog.tools.get_mut("cxx").unwrap();
+            compiler.executable = "clang++".into();
+            compiler.probe = vec!["--version".into()];
+            catalog.tools.get_mut("qt").unwrap().depends = vec!["cmake".into(), "cxx".into()];
+            catalog.tools.get_mut("qt").unwrap().executable = "qmake".into();
+        }
         catalog.order(catalog.tools.keys().cloned())?;
-        if cfg!(target_os = "linux") && config.existing_root.is_none() {
+        if cfg!(unix) && config.existing_root.is_none() {
             config.existing_root = config.testing_root.clone();
         }
         let managed = match config.managed_root.as_deref() {
@@ -701,6 +712,11 @@ impl Registry {
             let packages = include_str!(concat!(
                 env!("CARGO_MANIFEST_DIR"),
                 "/registry/linux-x64.json"
+            ));
+            #[cfg(target_os = "macos")]
+            let packages = include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/registry/macos-arm64.json"
             ));
             let bundled: BTreeMap<String, Vec<crate::provisioning::provision::Package>> =
                 serde_json::from_str(packages)?;
@@ -793,7 +809,7 @@ impl Registry {
                 "Managed tool storage must not redirect"
             );
             let mut options = fs::OpenOptions::new();
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             {
                 use std::os::unix::fs::OpenOptionsExt;
                 options.custom_flags(libc::O_NOFOLLOW).mode(0o600);
@@ -1661,7 +1677,7 @@ impl Registry {
             let tool = tool.filter(|tool| requirement.accepts(&tool.version));
             match tool {
                 Some(tool) => {
-                    #[cfg(target_os = "linux")]
+                    #[cfg(unix)]
                     if id == "qt"
                         && let Some(prefix) = query_qt(&tool.executable, "QT_INSTALL_PREFIX")
                     {
@@ -1897,7 +1913,7 @@ impl Registry {
                     ));
                 }
             }
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             if id == "qt"
                 && let Some(root) = env::var_os("QTDIR")
                     .map(PathBuf::from)
@@ -1915,6 +1931,14 @@ impl Registry {
                         .into_iter()
                         .map(|bin| (bin.join(&executable), "visual_studio_llvm".into(), None)),
                 );
+            }
+            #[cfg(target_os = "macos")]
+            if matches!(
+                id,
+                "clang" | "clang-tidy" | "llvm-cov" | "cxx" | "git" | "make"
+            ) && let Some(path) = apple_developer_tool(&executable)
+            {
+                paths.push((path, "xcode".into(), None));
             }
             if let Some(path) = env::var_os("PATH") {
                 paths.extend(
@@ -1950,8 +1974,8 @@ impl Registry {
                 if id == "rustc" && !direct_rust(&path) {
                     return None;
                 }
-                #[cfg(target_os = "linux")]
-                if id == "qt" && !linux_qt_kit(&path) {
+                #[cfg(unix)]
+                if id == "qt" && !unix_qt_kit(&path) {
                     return None;
                 }
                 requirement.accepts(&version).then(|| Identity {
@@ -2232,6 +2256,20 @@ impl Registry {
                     ][..],
                 ),
             ]
+        } else if cfg!(target_os = "macos") {
+            [
+                (
+                    "chromium",
+                    &[
+                        "chrome-mac-arm64/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing",
+                        "chrome-mac/Chromium.app/Contents/MacOS/Chromium",
+                    ][..],
+                ),
+                (
+                    "chromium-headless-shell",
+                    &["chrome-headless-shell-mac-arm64/chrome-headless-shell"][..],
+                ),
+            ]
         } else {
             [
                 (
@@ -2410,7 +2448,7 @@ impl Registry {
             .join(if cfg!(windows) { "npm.cmd" } else { "npm" })
             .canonicalize()
             .ok()?;
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         if node.package_sha256.is_some()
             && wrapper != bin.parent()?.join("lib/node_modules/npm/bin/npm-cli.js")
         {
@@ -2591,13 +2629,22 @@ fn retained_browser_proof(
     })
 }
 
-#[cfg(target_os = "linux")]
-fn linux_qt_kit(qmake: &Path) -> bool {
-    linux_qt_files(qmake).is_some()
+#[cfg(target_os = "macos")]
+fn apple_developer_tool(executable: &str) -> Option<PathBuf> {
+    let mut xcrun = Command::new("/usr/bin/xcrun");
+    xcrun.args(["--find", executable]);
+    let bytes = capture(&mut xcrun, 8192).ok()?;
+    let path = PathBuf::from(std::str::from_utf8(&bytes).ok()?.trim());
+    Root::local_path(&path).ok().filter(|path| path.is_file())
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) fn linux_qt_files(qmake: &Path) -> Option<Vec<PathBuf>> {
+#[cfg(unix)]
+fn unix_qt_kit(qmake: &Path) -> bool {
+    unix_qt_files(qmake).is_some()
+}
+
+#[cfg(unix)]
+pub(crate) fn unix_qt_files(qmake: &Path) -> Option<Vec<PathBuf>> {
     let libs = query_qt(qmake, "QT_INSTALL_LIBS")?;
     ["Qt6Core", "Qt6Widgets", "Qt6Concurrent", "Qt6Test"]
         .iter()
@@ -2606,14 +2653,18 @@ pub(crate) fn linux_qt_files(qmake: &Path) -> Option<Vec<PathBuf>> {
                 libs.join("cmake")
                     .join(module)
                     .join(format!("{module}Config.cmake")),
-                libs.join(format!("lib{module}.so.6")),
+                if cfg!(target_os = "macos") {
+                    libs.join(format!("{module}.framework/Versions/A/{module}"))
+                } else {
+                    libs.join(format!("lib{module}.so.6"))
+                },
             ]
         })
         .map(|path| path.canonicalize().ok().filter(|file| file.is_file()))
         .collect()
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn query_qt(qmake: &Path, key: &str) -> Option<PathBuf> {
     let output = capture(Command::new(qmake).args(["-query", key]), 8192).ok()?;
     let path = PathBuf::from(std::str::from_utf8(&output).ok()?.trim());
@@ -2622,16 +2673,11 @@ fn query_qt(qmake: &Path, key: &str) -> Option<PathBuf> {
 
 fn rust_component(id: &str, rustc: &Identity) -> Option<Identity> {
     let root = rustc.executable.parent()?.parent()?;
-    let host = if cfg!(windows) {
-        "x86_64-pc-windows-msvc"
-    } else {
-        "x86_64-unknown-linux-gnu"
-    };
     let component = match id {
         "rust-src" => root.join("lib/rustlib/src/rust/library/core/src/lib.rs"),
         "llvm-tools-preview" => root
             .join("lib/rustlib")
-            .join(host)
+            .join(crate::RUST_HOST)
             .join("bin")
             .join(exe_name("llvm-cov")),
         _ => return None,

@@ -35,7 +35,7 @@ impl Root {
             path.join("client.json").is_file(),
             "Initialize Toolchains with Setup.ps1 or setup.sh before previewing"
         );
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         validate_state_owner(&path)?;
         Ok(Self(Self::local_path(&path)?))
     }
@@ -44,7 +44,7 @@ impl Root {
         let path = Self::validate_local(path)?;
         #[cfg(windows)]
         fs::create_dir_all(path)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
             fs::DirBuilder::new()
@@ -98,7 +98,7 @@ impl Root {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn validate_state_owner(path: &Path) -> Result<()> {
     use std::os::unix::fs::MetadataExt;
     let info = fs::symlink_metadata(path)?;
@@ -125,6 +125,14 @@ fn default_state_root() -> Result<PathBuf> {
         .or_else(|| env::var_os("HOME").map(|path| PathBuf::from(path).join(".local/share")))
         .context("Set XDG_DATA_HOME or HOME")?
         .join("cirnetlab/toolchains/linux-x64"))
+}
+
+#[cfg(target_os = "macos")]
+fn default_state_root() -> Result<PathBuf> {
+    Ok(
+        PathBuf::from(env::var_os("HOME").context("HOME is missing")?)
+            .join("Library/Application Support/CIRNETLAB/Toolchains/macos-arm64"),
+    )
 }
 
 pub(crate) fn display_path(path: &Path) -> String {
@@ -193,21 +201,21 @@ pub(crate) fn capture_timed(
     {
         crate::provisioning::provision::capture_windows(command, timeout, limit, merge_stderr)
     }
-    #[cfg(all(target_os = "linux", not(test)))]
+    #[cfg(all(unix, not(test)))]
     {
-        crate::provisioning::linux_worker::capture(command, timeout, limit, merge_stderr)
+        crate::provisioning::unix_worker::capture(command, timeout, limit, merge_stderr)
     }
-    #[cfg(any(not(any(windows, target_os = "linux")), test))]
+    #[cfg(any(not(any(windows, unix)), test))]
     capture_direct(command, timeout, limit, merge_stderr)
 }
 
-#[cfg(all(any(windows, target_os = "linux"), not(test)))]
+#[cfg(all(any(windows, unix), not(test)))]
 thread_local! {
     static PROBE_STOP: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> =
         const { std::cell::RefCell::new(None) };
 }
 
-#[cfg(all(any(windows, target_os = "linux"), not(test)))]
+#[cfg(all(any(windows, unix), not(test)))]
 pub(crate) fn with_probe_stop<T>(run: impl FnOnce(&std::sync::atomic::AtomicBool) -> T) -> T {
     let stop = PROBE_STOP.with(|slot| slot.borrow().clone());
     run(stop
@@ -215,24 +223,24 @@ pub(crate) fn with_probe_stop<T>(run: impl FnOnce(&std::sync::atomic::AtomicBool
         .unwrap_or(&std::sync::atomic::AtomicBool::new(false)))
 }
 
-#[cfg(all(any(windows, target_os = "linux"), not(test)))]
+#[cfg(all(any(windows, unix), not(test)))]
 pub(crate) struct ProbeCancellation(Option<std::sync::Arc<std::sync::atomic::AtomicBool>>);
 
-#[cfg(all(any(windows, target_os = "linux"), not(test)))]
+#[cfg(all(any(windows, unix), not(test)))]
 impl ProbeCancellation {
     pub(crate) fn bind(stop: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
         Self(PROBE_STOP.with(|slot| slot.replace(Some(stop))))
     }
 }
 
-#[cfg(all(any(windows, target_os = "linux"), not(test)))]
+#[cfg(all(any(windows, unix), not(test)))]
 impl Drop for ProbeCancellation {
     fn drop(&mut self) {
         PROBE_STOP.with(|slot| slot.replace(self.0.take()));
     }
 }
 
-#[cfg(any(not(any(windows, target_os = "linux")), test))]
+#[cfg(any(not(any(windows, unix)), test))]
 pub(crate) fn capture_direct(
     command: &mut Command,
     timeout: Duration,

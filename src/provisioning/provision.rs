@@ -170,6 +170,11 @@ impl Package {
                 installer_version,
                 component,
             } => {
+                ensure!(
+                    !cfg!(target_os = "macos"),
+                    "Provision the Apple Silicon Qt SDK separately"
+                );
+
                 validate_artifact(artifact)?;
                 let platform = if cfg!(windows) {
                     "win64_msvc2022_64"
@@ -665,6 +670,11 @@ fn rust_package(
             env!("CARGO_MANIFEST_DIR"),
             "/registry/bootstrap.json"
         ))
+    } else if cfg!(target_os = "macos") {
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/registry/bootstrap-macos-arm64.json"
+        ))
     } else {
         include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -718,6 +728,12 @@ fn rust_package(
 
 fn owner_action(tool: &str) -> &'static str {
     match tool {
+        "git" | "clang" | "cxx" | "make" if cfg!(target_os = "macos") => {
+            "Install Xcode Command Line Tools with xcode-select --install, or select a reviewed Xcode installation."
+        }
+        "qt" if cfg!(target_os = "macos") => {
+            "Install a compatible Apple Silicon Qt kit separately and set QTDIR."
+        }
         "msvc" => "Install the Visual Studio 2022 or 2026 x64 C++ Build Tools workload.",
         "windows-sdk" => {
             "Install an x64 Windows SDK with C++ headers, libraries, rc.exe and mt.exe."
@@ -1373,9 +1389,9 @@ fn finish_install(
             }
         }
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     if tool == "qt" {
-        for file in crate::resolution::registry::linux_qt_files(&binary)
+        for file in crate::resolution::registry::unix_qt_files(&binary)
             .context("Qt kit lacks required modules")?
         {
             let path = file
@@ -1541,7 +1557,7 @@ fn install_web(
     if offline {
         command.arg("--offline");
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     command.arg("--no-bin-links");
     run(&command, stop, SOURCE_TIMEOUT, log)?;
     let proof =
@@ -1693,7 +1709,7 @@ fn system_tool(name: &str) -> Result<PathBuf> {
             .join("System32")
             .join(name))
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     {
         let executable = Path::new("/usr/bin").join(name);
         ensure!(
@@ -1721,7 +1737,7 @@ fn extract_tar(
         .arg(format!("--strip-components={strip_components}"))
         .arg("-C")
         .arg(destination);
-    #[cfg(target_os = "linux")]
+    #[cfg(unix)]
     command.args(["--no-same-owner", "--no-same-permissions"]);
     run(&command, stop, SOURCE_TIMEOUT, log)
 }
@@ -1762,7 +1778,7 @@ fn install_rustup(
         let stage = tempfile::tempdir_in(store)?;
         let installer = stage.path().join(exe_name("rustup-init"));
         fs::copy(cached, &installer)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&installer, fs::Permissions::from_mode(0o700))?;
@@ -2199,8 +2215,8 @@ fn supervise_windows(
     result
 }
 
-#[cfg(target_os = "linux")]
-use crate::provisioning::linux_worker::run;
+#[cfg(unix)]
+use crate::provisioning::unix_worker::run;
 
 #[cfg(test)]
 mod tests {
