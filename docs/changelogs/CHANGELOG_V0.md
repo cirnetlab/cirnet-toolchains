@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- Supply the ephemeral account's password in memory for cross-user Windows S4U task registration.
+
 - Pass the temporary local account object when adding it to the Windows Users group during CI preflight.
 
 - Use a temporary local Windows standard account and Task Scheduler S4U/Limited for offline CI. Gate dependency fetch on a real batch-logon preflight and verify the packaged executable against the smoke-test digest.

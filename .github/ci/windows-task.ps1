@@ -58,17 +58,55 @@ function Stop-Task([string]$Name) {
     }
 }
 
+function New-TemporaryPassword {
+    ConvertTo-SecureString ([Convert]::ToHexString(
+        [Security.Cryptography.RandomNumberGenerator]::GetBytes(32)) + '!Aa1') -AsPlainText -Force
+}
+
+function New-S4UTaskDefinition($Scheduler, [string]$UserId, [string]$Executable,
+    [string]$Arguments, [string]$WorkingDirectory, [int]$Timeout) {
+    $definition = $Scheduler.NewTask(0)
+    $definition.Principal.UserId = $UserId
+    $definition.Principal.LogonType = 2 # TASK_LOGON_S4U
+    $definition.Principal.RunLevel = 0 # TASK_RUNLEVEL_LUA
+    $definition.Settings.ExecutionTimeLimit = [Xml.XmlConvert]::ToString([TimeSpan]::FromSeconds($Timeout))
+    $definition.Settings.MultipleInstances = 2 # TASK_INSTANCES_IGNORE_NEW
+    $action = $definition.Actions.Create(0) # TASK_ACTION_EXEC
+    $action.Path = $Executable
+    $action.Arguments = $Arguments
+    $action.WorkingDirectory = $WorkingDirectory
+    $definition
+}
+
+function Register-S4UTask([string]$Name, $Account, [string]$Executable, [string]$Arguments,
+    [string]$WorkingDirectory, [int]$Timeout) {
+    $scheduler = New-Object -ComObject Schedule.Service
+    $scheduler.Connect()
+    $folder = $scheduler.GetFolder('\')
+    $userId = "$env:COMPUTERNAME\$($Account.Name)"
+    $definition = New-S4UTaskDefinition $scheduler $userId $Executable $Arguments $WorkingDirectory $Timeout
+    # Cross-user S4U registration requires the target account's password.
+    # Rotate it in memory for each step. S4U does not save it with the task.
+    $password = New-TemporaryPassword
+    try {
+        Set-LocalUser -SID ([Security.Principal.SecurityIdentifier]::new($Account.Sid)) -Password $password
+        $credential = [pscredential]::new($userId, $password)
+        $null = $folder.RegisterTaskDefinition($Name, $definition, 2, $userId,
+            $credential.GetNetworkCredential().Password, 2, $null) # TASK_CREATE, TASK_LOGON_S4U
+    } finally {
+        $password.Dispose()
+    }
+}
+
 function Invoke-LimitedTask($Account, [string]$TaskMode, [int]$Timeout, [uint32]$ExpectedExit) {
     $name = "$($Account.Name)-$TaskMode"
     $phase = 'register'
     $pwsh = (Get-Process -Id $PID).Path
     $runner = Join-Path $lane 'windows-task-child.ps1'
     $taskArgs = '-NoProfile -NonInteractive -File "{0}" -Mode {1} -Root "{2}" -Sid {3}' -f $runner,$TaskMode,$lane,$Account.Sid
-    $action = New-ScheduledTaskAction -Execute $pwsh -Argument $taskArgs -WorkingDirectory (Join-Path $lane 'work')
-    $limited = New-ScheduledTaskPrincipal -UserId "$env:COMPUTERNAME\$($Account.Name)" -LogonType S4U -RunLevel Limited
-    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds $Timeout) -MultipleInstances IgnoreNew
     try {
-        $task = Register-ScheduledTask -TaskName $name -TaskPath '\' -Action $action -Principal $limited -Settings $settings
+        Register-S4UTask $name $Account $pwsh $taskArgs (Join-Path $lane 'work') $Timeout
+        $task = Get-ScheduledTask -TaskPath '\' -TaskName $name
         $phase = 'verify registration'
         if ($task.Principal.LogonType -ne 'S4U' -or $task.Principal.RunLevel -ne 'Limited') {
             throw 'Task Scheduler did not retain the required S4U/Limited principal.'
@@ -121,8 +159,7 @@ if ($Mode -eq 'Preflight') {
     $name = 'CnlCi' + [guid]::NewGuid().ToString('N').Substring(0,14)
     $account = @{Name=$name; Sid=''; PreflightPassed=$false}
     $account | ConvertTo-Json | Set-Content -LiteralPath $record
-    $password = ConvertTo-SecureString ([Convert]::ToHexString(
-        [Security.Cryptography.RandomNumberGenerator]::GetBytes(32)) + '!Aa1') -AsPlainText -Force
+    $password = New-TemporaryPassword
     try {
         $user = New-LocalUser -Name $name -Password $password -Description "CIRNET CI ephemeral $name"
     } finally { $password.Dispose() }
