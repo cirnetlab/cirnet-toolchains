@@ -130,7 +130,7 @@ if ($Mode -eq 'Preflight') {
     $account | ConvertTo-Json | Set-Content -LiteralPath $record
     $users = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
     if ($user.SID.Value -notin (Get-LocalGroupMember -SID $users | ForEach-Object { $_.SID.Value })) {
-        Add-LocalGroupMember -SID $users -Member $user.SID
+        Add-LocalGroupMember -SID $users -Member $user
     }
     New-Item -ItemType Directory -Path $lane | Out-Null
     $acl = Get-Acl -LiteralPath $lane
