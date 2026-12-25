@@ -2,6 +2,6 @@
 
 The [CIRNETLAB organization licensing policy](https://github.com/cirnetlab/.github/blob/main/LICENSING.md) applies to this repository's eligible material.
 
-The licensing transition is pending ownership and compliance review. Preserve existing GPLv3 text, copyright notices, historical grants and third-party terms. Review historical content, contributor rights, third-party components and distribution obligations before adoption. The placeholder tree does not establish ownership or prove the absence of earlier grants.
+Tran Nguyen Hien has approved the CIRNETLAB Proprietary License in the root `LICENSE` for repository materials he owns and expressly designates as proprietary.
 
-Record the verified legal rightsholder, covered paths and exceptions, effective revision and date, and approved contact before adoption.
+Pre-existing GPLv3 grants and third-party license terms continue to apply to the materials they cover. Preserve their license texts, copyright notices and applicable distribution obligations.
