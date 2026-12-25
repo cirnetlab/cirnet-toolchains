@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- Use a temporary local Windows standard account and Task Scheduler S4U/Limited for offline CI. Gate dependency fetch on a real batch-logon preflight and verify the packaged executable against the smoke-test digest.
+
 - Isolate the restricted Windows CI process on a private desktop and verify its token, Cargo environment and exit code before fetching dependencies.
 
 - Run hosted Windows verification with a standard user token, and include worker output when a supervision regression fails.

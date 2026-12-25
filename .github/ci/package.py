@@ -20,13 +20,20 @@ if results != dict.fromkeys(stages, "PASS"):
 
 name = "cirnet-toolchains" + (".exe" if target == "x86_64-pc-windows-msvc" else "")
 binary = Path(os.environ["CARGO_TARGET_DIR"]) / "release" / name
-identity = json.loads(subprocess.check_output([binary, "--identity"]))
+binary_bytes = binary.read_bytes()
+binary_digest = hashlib.sha256(binary_bytes).hexdigest()
+if target == "x86_64-pc-windows-msvc":
+    verified_digest = (logs / "verified-windows-binary.sha256").read_text(encoding="utf-8").strip()
+    if binary_digest != verified_digest:
+        raise SystemExit("Windows executable bytes differ from the standard-user smoke test.")
+    identity = json.loads((logs / "binary-identity.log").read_text(encoding="utf-8"))
+else:
+    identity = json.loads(subprocess.check_output([binary, "--identity"]))
 if identity["revision"] != revision or identity["protocol"] != 1:
     raise SystemExit("Release binary identity does not match the verified source and protocol.")
 
 output.mkdir(exist_ok=True)
 archive = output / f"cirnet-toolchains-{target}-{revision}.zip"
-binary_bytes = binary.read_bytes()
 with ZipFile(archive, "w") as bundle:
     for filename, data, mode in (
         ("LICENSE", subprocess.check_output(["git", "show", f"{revision}:LICENSE"]), 0o644),
@@ -46,7 +53,7 @@ metadata = {
     ).hexdigest(),
     "target": target,
     "client_identity": identity,
-    "executable": {"name": name, "sha256": hashlib.sha256(binary_bytes).hexdigest()},
+    "executable": {"name": name, "sha256": binary_digest},
     "consumers": {"cli": os.environ["CLI_REVISION"], "testing": os.environ["TESTING_REVISION"]},
     "environment": json.loads((logs / "environment.json").read_text(encoding="utf-8")),
     "verification": results,

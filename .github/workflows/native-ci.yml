@@ -48,6 +48,12 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Probe Windows standard-user logon
+        if: runner.os == 'Windows'
+        id: windows_preflight
+        timeout-minutes: 3
+        run: ./.github/ci/windows-task.ps1 Preflight
+
       - name: Validate native host and pinned Rust
         id: host
         run: ./.github/ci/verify.ps1 Host
@@ -87,21 +93,39 @@ jobs:
         run: ./.github/ci/verify.ps1 Fetch
 
       - name: Formatting, Clippy and regression suite
+        if: runner.os == 'Linux'
         id: checks
         run: ./.github/ci/verify.ps1 Checks
 
       - name: Build locked release binaries
+        if: runner.os == 'Linux'
         id: build
         run: ./.github/ci/verify.ps1 Build
 
       - name: Offline bootstrap, IPC and pinned consumers
+        if: runner.os == 'Linux'
         id: smoke
         timeout-minutes: 8
         run: ./.github/ci/verify.ps1 Smoke
 
+      - name: Verify and build offline under the Windows standard user
+        if: runner.os == 'Windows'
+        id: windows_verify
+        timeout-minutes: 20
+        run: ./.github/ci/windows-task.ps1 Verify
+
+      - name: Remove Windows verification account and tasks
+        if: always() && runner.os == 'Windows'
+        id: windows_cleanup
+        timeout-minutes: 3
+        run: ./.github/ci/windows-task.ps1 Cleanup
+
       - name: Write stage results
         if: always()
         env:
+          WINDOWS_PREFLIGHT_RESULT: ${{ steps.windows_preflight.outcome }}
+          WINDOWS_VERIFY_RESULT: ${{ steps.windows_verify.outcome }}
+          WINDOWS_CLEANUP_RESULT: ${{ steps.windows_cleanup.outcome }}
           HOST_RESULT: ${{ steps.host.outcome }}
           FETCH_RESULT: ${{ steps.fetch.outcome }}
           CHECKS_RESULT: ${{ steps.checks.outcome }}
@@ -118,6 +142,24 @@ jobs:
               'cancelled' { 'CANCELLED' }
               default { 'NOT_RUN' }
             }
+          }
+          if ($IsWindows) {
+            if ($env:WINDOWS_PREFLIGHT_RESULT -eq 'failure') { $results.host = 'BLOCKED' }
+            $details = Join-Path $env:CI_LOGS 'windows-verification.json'
+            $recorded = if (Test-Path -LiteralPath $details) {
+              Get-Content -LiteralPath $details -Raw | ConvertFrom-Json -AsHashtable
+            } else { @{} }
+            foreach ($stage in 'checks','build','smoke') {
+              if ($recorded[$stage] -in 'PASS','FAIL','NOT_RUN') { $results[$stage] = $recorded[$stage] }
+            }
+            if ($env:WINDOWS_VERIFY_RESULT -eq 'failure' -and 'FAIL' -notin $results.Values) {
+              $results.smoke = 'FAIL'
+            }
+            if ($env:WINDOWS_VERIFY_RESULT -eq 'success' -and
+                ($results.checks -ne 'PASS' -or $results.build -ne 'PASS' -or $results.smoke -ne 'PASS')) {
+              throw 'The Windows scheduled task did not report all mandatory stages.'
+            }
+            if ($env:WINDOWS_CLEANUP_RESULT -ne 'success' -and $results.smoke -eq 'PASS') { $results.smoke = 'FAIL' }
           }
           $results | ConvertTo-Json | Set-Content (Join-Path $env:CI_LOGS 'results.json')
           $results.GetEnumerator() | ForEach-Object { "- $($_.Key) **$($_.Value)**" } |

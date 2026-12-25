@@ -1,12 +1,10 @@
 #requires -Version 7.4
 param(
-    [Parameter(Mandatory)][ValidateSet('Host','Preflight','ExitProbe','Fetch','Checks','Build','Smoke')][string]$Stage,
-    [string]$VerificationDesktop
+    [Parameter(Mandatory)][ValidateSet('Host','Fetch','Checks','Build','Smoke')][string]$Stage
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false
-$entryDirectory = (Get-Location).Path
 $root = (Resolve-Path "$PSScriptRoot/../..").Path
 Set-Location -LiteralPath $root
 $logs = if ($env:CI_LOGS) { $env:CI_LOGS } else { Join-Path $env:RUNNER_TEMP 'cirnet-ci-logs' }
@@ -21,71 +19,10 @@ function Require([bool]$Condition, [string]$Message) {
     if (!$Condition) { throw $Message }
 }
 
-if ($IsWindows -and $Stage -in 'Preflight','ExitProbe','Checks','Smoke') {
+if ($IsWindows -and $Stage -in 'Checks','Build','Smoke') {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
     $principal = [Security.Principal.WindowsPrincipal]::new($identity)
-    $admin = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-    if ($VerificationDesktop) {
-        Add-Type -Path "$PSScriptRoot/WindowsStandardUser.cs"
-        Require (!$admin -and ![CirnetStandardUser]::IsElevated($identity.AccessToken)) 'Windows verification child is elevated.'
-        $desktop = [CirnetStandardUser]::CurrentDesktop()
-        Require ($desktop -ceq $VerificationDesktop) "Windows verification attached to an unexpected desktop: $desktop."
-        Require ($entryDirectory -ieq $root) "Windows verification started in the wrong directory: $entryDirectory."
-        @('administrator=false','tokenElevated=false',"desktop=$desktop","workingDirectory=$entryDirectory") |
-            Set-Content (Join-Path $logs "windows-$Stage-token.log")
-    } elseif ($Stage -in 'Preflight','ExitProbe' -or $admin) {
-        & "$PSScriptRoot/windows-standard-user.ps1" -Stage $Stage -Logs $logs
-        return
-    } else {
-        'administrator=false' | Set-Content (Join-Path $logs "windows-$Stage-token.log")
-    }
-}
-
-if ($Stage -eq 'ExitProbe') {
-    Require ($IsWindows -and !!$VerificationDesktop) 'ExitProbe requires a Windows verification child.'
-    exit 73
-}
-
-if ($Stage -eq 'Preflight') {
-    Require ($IsWindows -and !!$VerificationDesktop) 'Preflight requires a Windows verification child.'
-    $profile = $env:USERPROFILE
-    $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $profile '.cargo' }
-    $rustup = (Get-Command rustup -CommandType Application).Path
-    $cargo = (Get-Command cargo -CommandType Application).Path
-    $rustHome = Invoke-Logged 'preflight-rustup-home' $rustup @('show','home') | Select-Object -Last 1
-    $rust = @(Invoke-Logged 'preflight-rustc' 'rustc' @('-vV'))
-    Require ($rust -ccontains "host: $env:CI_TARGET") 'Preflight Rust host differs from the pinned target.'
-    Invoke-Logged 'preflight-cargo' $cargo @('--version')
-    foreach ($directory in $profile,$env:LOCALAPPDATA,$cargoHome,$rustHome) {
-        Require ([IO.Path]::IsPathFullyQualified($directory) -and
-            (Test-Path -LiteralPath $directory -PathType Container)) "Preflight cannot access directory: $directory."
-    }
-
-    $null = Get-Content -LiteralPath (Join-Path $root 'Cargo.lock') -TotalCount 1
-    New-Item -ItemType Directory -Force $env:CARGO_TARGET_DIR | Out-Null
-    foreach ($directory in @($env:CARGO_TARGET_DIR, [IO.Path]::GetTempPath())) {
-        $probePath = Join-Path $directory ".cirnet-ci-$([guid]::NewGuid().ToString('N'))"
-        $probe = [IO.FileStream]::new($probePath, [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite,
-            [IO.FileShare]::None, 4096, [IO.FileOptions]::DeleteOnClose)
-        try {
-            $probe.WriteByte(73)
-            $probe.Position = 0
-            Require ($probe.ReadByte() -eq 73) "Preflight could not read back its probe in $directory."
-        } finally { $probe.Dispose() }
-    }
-    [ordered]@{
-        profile = $profile
-        local_app_data = $env:LOCALAPPDATA
-        path_entries = $env:PATH.Split(';').Count
-        cargo = $cargo
-        cargo_home = $cargoHome
-        rustup = $rustup
-        rustup_home = $rustHome
-        target_dir = $env:CARGO_TARGET_DIR
-        working_directory = $entryDirectory
-        desktop = $VerificationDesktop
-    } | ConvertTo-Json | Set-Content (Join-Path $logs 'windows-preflight-environment.json')
-    return
+    Require (!$principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) 'Windows verification requires a non-administrator account.'
 }
 if ($Stage -eq 'Host') {
     Require ([Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq 'X64' -and
@@ -145,10 +82,6 @@ if ($Stage -eq 'Host') {
     Invoke-Logged 'rustup' 'rustup' @('toolchain','install',"$channel-$env:CI_TARGET",'--profile','minimal','--component','rustfmt,clippy')
     $rust = @(Invoke-Logged 'rustc' 'rustc' @('-vV'))
     Require ($rust -ccontains "host: $env:CI_TARGET" -and $rust -ccontains "release: $channel") 'Rust host or release differs from the reviewed target.'
-    if ($IsWindows) {
-        & "$PSScriptRoot/windows-standard-user.ps1" -Stage Preflight -Logs $logs
-        & "$PSScriptRoot/windows-standard-user.ps1" -Stage ExitProbe -Logs $logs
-    }
     $details.rustc = $rust
     $details.cargo = (Invoke-Logged 'cargo-version' 'cargo' @('--version'))
     $details.git = (Invoke-Logged 'git-version' 'git' @('--version'))
