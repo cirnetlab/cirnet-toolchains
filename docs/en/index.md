@@ -10,6 +10,8 @@ The Linux bootstrap continues to accept Ubuntu 24.04 LTS x64 for compatibility. 
 
 ## macOS ARM64 candidate
 
+The macOS bootstrap uses system Perl to hash the same sorted source paths, byte counts and CRLF-normalized contents as the Rust build. A mismatched prebuilt client stops activation. Check the reported source digest against `cirnet-toolchains --identity` and use a binary built from the selected checkout.
+
 On Apple Silicon, use a native ARM64 shell and run `bash ./setup.sh --auto`. Source builds require Apple Clang from Xcode or Xcode Command Line Tools. Toolchains discovers Apple developer tools through `xcrun`. The macOS catalog pins Node.js, Go, CMake and Rustup artifacts. Tools without a catalog package require a compatible installation or a reviewed provider.
 
 The default state root is `~/Library/Application Support/CIRNETLAB/Toolchains/macos-arm64`. Set `CIRNET_TOOLCHAINS_ROOT` to override it. Testing tools use `.cirnet-toolchains/macos-arm64` under the selected testing directory. The service authenticates Unix socket peers by UID and checks the executable for the kernel-reported PID. Darwin supervises providers in their process group and signals the group on timeout, cancellation or service interruption. Providers on macOS must keep descendants in the assigned group.

@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- Match the Rust source identity during macOS bootstrap without relying on BSD text formatting.
+
 - Add a macOS ARM64 candidate with Apple developer tool discovery, verified bootstrap and catalog inputs, Unix service support, and a native CI lane for pinned CLI integration.
 
 - Group Rust source by client, resolution, provisioning, and service responsibilities while preserving the public API and IPC protocol.

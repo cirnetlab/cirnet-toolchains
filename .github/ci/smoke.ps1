@@ -111,6 +111,7 @@ try {
     Assert-Smoke (($rejected -join ' ') -match 'SHA-256') 'Bootstrap rejected the input for a reason other than integrity.'
     $installed = Join-Path $state "clients/$sha/cirnet-toolchains$suffix"
     $selection = Get-Content (Join-Path $state 'client.json') -Raw | ConvertFrom-Json -AsHashtable
+    Assert-Smoke ($identity.source_sha256 -cmatch '^[a-f0-9]{64}$' -and $selection.source_sha256 -ceq $identity.source_sha256) 'Bootstrap and the Rust build disagree on the source digest.'
     Assert-Smoke ($selection.sha256 -ceq $sha -and (Get-FileHash -LiteralPath $installed).Hash -ieq $sha) 'Bootstrap did not activate the verified binary.'
     $env:CIRNET_TOOLCHAINS_EXE = $installed
     $env:CIRNET_TOOLCHAINS_SHA256 = $sha

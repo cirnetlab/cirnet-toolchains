@@ -90,6 +90,25 @@ trap 'rm -rf -- "$stage"' EXIT
 
 source_digest() (
     cd "$checkout"
+    if [[ $platform == macos-arm64 ]]; then
+        # Match build.rs byte for byte. BSD wc pads counts and BSD sed can
+        # change a missing final newline. Read each source file only once.
+        { printf '%s\0' Cargo.toml Cargo.lock build.rs rust-toolchain.toml; find src registry -type f -print0; } |
+            /usr/bin/perl -0e '
+                use strict;
+                use warnings;
+                for my $name (sort <STDIN>) {
+                    chomp $name;
+                    open my $file, "<:raw", $name or die "Cannot read $name: $!";
+                    local $/;
+                    my $bytes = <$file>;
+                    close $file or die "Cannot close $name: $!";
+                    $bytes =~ s/\r\n/\n/g;
+                    print $name, "\n", length($bytes), "\n", $bytes;
+                }
+            ' | hash_stream | cut -d' ' -f1
+        return
+    fi
     { printf '%s\n' Cargo.toml Cargo.lock build.rs rust-toolchain.toml; find src registry -type f -print; } |
         sort | while IFS= read -r file; do
             size=$(sed 's/\r$//' "$file" | wc -c)
@@ -152,7 +171,7 @@ elif [[ -z $client ]] || ! compatible "$client"; then
     client="$root/bootstrap/target/release/cirnet-toolchains"
     kind=source
 fi
-compatible "$client" || fail "Client source identity or protocol does not match this checkout."
+compatible "$client" || fail "Client source identity or protocol does not match this checkout (expected $platform, protocol 1, source $source_hash)."
 if [[ -n ${kind:-} ]]; then
     digest=$(hash_file "$client")
     install_path="$root/clients/$digest"

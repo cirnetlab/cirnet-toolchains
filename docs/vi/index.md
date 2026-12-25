@@ -10,6 +10,8 @@ Bootstrap Linux vẫn chấp nhận Ubuntu 24.04 LTS x64 để duy trì khả n�
 
 ## Ứng viên macOS ARM64
 
+Bootstrap trên macOS dùng Perl của hệ thống để băm đường dẫn đã sắp xếp, số byte và nội dung đã chuẩn hóa CRLF giống bước build Rust. Nếu client dựng sẵn không khớp, quá trình kích hoạt sẽ dừng. Đối chiếu mã băm nguồn trong thông báo với `cirnet-toolchains --identity` và dùng bản dựng từ đúng checkout đã chọn.
+
 Trên Apple Silicon, dùng shell ARM64 native và chạy `bash ./setup.sh --auto`. Build từ mã nguồn cần Apple Clang từ Xcode hoặc Xcode Command Line Tools. Toolchains dùng `xcrun` để tìm công cụ phát triển của Apple. Danh mục macOS ghim các gói Node.js, Go, CMake và Rustup. Công cụ ngoài danh mục cần bản cài tương thích hoặc nguồn cấp phát đã rà soát.
 
 Thư mục trạng thái mặc định là `~/Library/Application Support/CIRNETLAB/Toolchains/macos-arm64`. Dùng `CIRNET_TOOLCHAINS_ROOT` để chọn vị trí khác. Công cụ kiểm thử nằm trong `.cirnet-toolchains/macos-arm64` của kho đã chọn. Dịch vụ xác thực UID của tiến trình kết nối Unix socket và kiểm tra tệp thực thi qua PID do hệ điều hành cung cấp. Darwin giám sát tiến trình theo nhóm và gửi tín hiệu kết thúc khi quá thời gian, bị hủy hoặc dịch vụ gián đoạn. Tiến trình con của nhà cung cấp trên macOS phải ở trong nhóm được cấp.
