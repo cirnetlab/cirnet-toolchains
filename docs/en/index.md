@@ -10,6 +10,8 @@ The Linux bootstrap continues to accept Ubuntu 24.04 LTS x64 for compatibility. 
 
 ## macOS ARM64 candidate
 
+If GitHub confirms that no hosted `macos-26` ARM64 runner acquired the job due to capacity, a separate workflow can retry just that job. The limit is three attempts total, including manual attempts. A started step, a failed test, another failing job or a cancellation without capacity evidence prevents retry. Exhaustion reports `BLOCKED` and leaves native CI failed.
+
 The macOS bootstrap uses system Perl to hash the same sorted source paths, byte counts and CRLF-normalized contents as the Rust build. A mismatched prebuilt client stops activation. Check the reported source digest against `cirnet-toolchains --identity` and use a binary built from the selected checkout.
 
 On Apple Silicon, use a native ARM64 shell and run `bash ./setup.sh --auto`. Source builds require Apple Clang from Xcode or Xcode Command Line Tools. Toolchains discovers Apple developer tools through `xcrun`. The macOS catalog pins Node.js, Go, CMake and Rustup artifacts. Tools without a catalog package require a compatible installation or a reviewed provider.

@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- Retry an unassigned macOS ARM64 job at most twice when GitHub confirms hosted runner capacity exhaustion.
+
 - Match the Rust source identity during macOS bootstrap without relying on BSD text formatting.
 
 - Add a macOS ARM64 candidate with Apple developer tool discovery, verified bootstrap and catalog inputs, Unix service support, and a native CI lane for pinned CLI integration.

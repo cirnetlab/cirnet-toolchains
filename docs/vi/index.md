@@ -10,6 +10,8 @@ Bootstrap Linux vẫn chấp nhận Ubuntu 24.04 LTS x64 để duy trì khả n�
 
 ## Ứng viên macOS ARM64
 
+Nếu GitHub xác nhận không có runner `macos-26` ARM64 nhận job do thiếu công suất, một workflow riêng có thể chạy lại đúng job đó. Giới hạn là ba lần chạy, tính cả lần chạy lại thủ công. Hệ thống không thử lại nếu đã có bước bắt đầu, kiểm thử lỗi, job khác lỗi hoặc thiếu bằng chứng về nguyên nhân hủy. Khi hết lượt, workflow báo `BLOCKED` và CI native vẫn thất bại.
+
 Bootstrap trên macOS dùng Perl của hệ thống để băm đường dẫn đã sắp xếp, số byte và nội dung đã chuẩn hóa CRLF giống bước build Rust. Nếu client dựng sẵn không khớp, quá trình kích hoạt sẽ dừng. Đối chiếu mã băm nguồn trong thông báo với `cirnet-toolchains --identity` và dùng bản dựng từ đúng checkout đã chọn.
 
 Trên Apple Silicon, dùng shell ARM64 native và chạy `bash ./setup.sh --auto`. Build từ mã nguồn cần Apple Clang từ Xcode hoặc Xcode Command Line Tools. Toolchains dùng `xcrun` để tìm công cụ phát triển của Apple. Danh mục macOS ghim các gói Node.js, Go, CMake và Rustup. Công cụ ngoài danh mục cần bản cài tương thích hoặc nguồn cấp phát đã rà soát.

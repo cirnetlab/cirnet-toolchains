@@ -1,0 +1,77 @@
+name: Retry unassigned macOS runner
+
+on:
+  workflow_run:
+    workflows: ['Native CI and release artifacts']
+    types: [completed]
+
+permissions: {}
+
+concurrency:
+  group: macos-capacity-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    if: github.event.workflow_run.conclusion == 'failure' && github.event.workflow_run.path == '.github/workflows/native-ci.yml'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 3
+    permissions:
+      actions: write
+      checks: read
+    steps:
+      # Never check out the triggering revision or consume its artifacts with this token.
+      - name: Require an unassigned native job and both hosted capacity annotations
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import json
+          import os
+          import subprocess
+          from pathlib import Path
+
+          run = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())["workflow_run"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          base = f"repos/{repo}"
+          route = f"actions/runs/{int(run['id'])}"
+          attempt = int(run["run_attempt"])
+
+          def get(path):
+              return json.loads(subprocess.check_output(["gh", "api", f"{base}/{path}"]))
+
+          def stop(message, blocked=False):
+              print(message)
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+                  print(message, file=summary)
+              raise SystemExit(1 if blocked else 0)
+
+          jobs = get(f"{route}/attempts/{attempt}/jobs")["jobs"]
+          mac = [j for j in jobs if j["name"] == "Native aarch64-apple-darwin"]
+          if len(mac) != 1 or any(j["conclusion"] != "success" for j in jobs if j != mac[0]):
+              stop("No retry. The failure is not isolated to the macOS job.")
+          job = mac[0]
+          if (job["status"] != "completed" or job["conclusion"] != "cancelled"
+                  or job["labels"] != ["macos-26"] or job["steps"] != []
+                  or job["runner_id"] not in (0, None) or job["runner_name"]
+                  or job["run_attempt"] != attempt or job["head_sha"] != run["head_sha"]):
+              stop("No retry. The job ran or does not match the cancelled ARM64 attempt.")
+
+          job_id = int(job["id"])
+          annotations = get(f"check-runs/{job_id}/annotations")
+          failures = [a["message"] for a in annotations if a["annotation_level"] == "failure"]
+          capacity = any(a["annotation_level"] == "notice" and
+                         "Due to capacity constraints, jobs targeting macOS arm64 runners" in a["message"]
+                         for a in annotations)
+          if failures != ["The job was not acquired by Runner of type hosted even after multiple attempts"] or not capacity:
+              stop("No retry. GitHub did not confirm a hosted macOS capacity failure.")
+
+          current = get(route)
+          if (current["run_attempt"] != attempt or current["conclusion"] != "failure"
+                  or current["status"] != "completed" or current["head_sha"] != run["head_sha"]):
+              stop("No retry. The attempt is no longer current.")
+          if attempt >= 3:
+              stop(f"BLOCKED. No macos-26 runner for run {run['id']} after three attempts.", blocked=True)
+
+          subprocess.run(["gh", "api", "--method", "POST", f"{base}/actions/jobs/{job_id}/rerun"], check=True)
+          stop(f"Requested macos-26 retry {attempt}/2 for job {job_id} in run {run['id']}.")
