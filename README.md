@@ -1,21 +1,21 @@
 # CIRNET Toolchains
 
-`cirnet-toolchains` quản lý tập trung việc tải, cài đặt, kiểm tra phiên bản và cung cấp môi trường công cụ kỹ thuật dùng chung cho toàn bộ repository thuộc tổ chức CIRNETLAB.
+`cirnet-toolchains` manages tool downloads, installation, version checks, and development environments for CIRNETLAB repositories.
 
-Toolchains tự động phát hiện nhu cầu công cụ của workspace, tái sử dụng phiên bản tương thích và cung cấp môi trường riêng cho từng repository. Không cần cài thủ công từng công cụ được hỗ trợ.
+Toolchains detects the tools a workspace needs, reuses compatible versions, and provides a separate environment for each repository.
 
-## 1. Nền tảng vận hành chính thức và yêu cầu
+## 1. Production platforms and prerequisites
 
-Windows x64 và Ubuntu 26.04 LTS x64 là hai nền tảng được nghiệm thu chính thức để vận hành. Xem [phạm vi hỗ trợ và tương thích](docs/vi/index.md#nền-tảng-vận-hành-chính-thức).
+Windows x64 and Ubuntu 26.04 LTS x64 are the officially accepted production platforms. See the [platform support and compatibility notes](docs/en/index.md#production-platforms).
 
-| Hệ điều hành | Điều kiện cần chuẩn bị |
+| Platform | Prerequisites |
 | --- | --- |
-| Windows x64 | Windows PowerShell 5.1 trở lên; Visual Studio 2022 hoặc 2026 C++ Build Tools (MSVC x64) và Windows SDK nếu build từ mã nguồn hoặc cần biên dịch C++. |
-| Ubuntu 26.04 LTS x64 | Bash; trình biên dịch và các thư viện hệ thống cần thiết nếu build từ mã nguồn. Xem [hướng dẫn Linux](docs/vi/index.md#thiết-lập-workspace-tự-động). |
+| Windows x64 | Windows PowerShell 5.1 or later. Install Visual Studio 2022 or 2026 C++ Build Tools (MSVC x64) and the Windows SDK if you build from source or compile C++. |
+| Ubuntu 26.04 LTS x64 | Bash. Install the compiler and system libraries required for source builds. See the [Linux setup guide](docs/en/index.md#automatic-workspace-setup). |
 
-Chạy bằng tài khoản người dùng thông thường. Nếu có client dựng sẵn đã được xác minh độc lập bằng SHA-256, có thể bootstrap mà không cần cài Rust trước. Các điều kiện hệ thống phục vụ build dự án vẫn phải được đáp ứng.
+Run setup as a standard user. You can bootstrap without installing Rust first if you have a prebuilt client that you independently verified against its SHA-256 checksum. Project builds still require their own system prerequisites.
 
-Chuẩn bị các Git checkout của CIRNETLAB trong một thư mục chung. Ví dụ:
+Put your CIRNETLAB Git checkouts under a common directory. The following layout shows where the checkouts and testing storage can go.
 
 ```text
 CIRNETLAB/
@@ -23,15 +23,15 @@ CIRNETLAB/
 │   ├── cirnet-toolchains/
 │   ├── cirnet-cli/
 │   ├── cirnet-testing/
-│   └── ... (các repository CIRNETLAB khác)
+│   └── ... (other CIRNETLAB repositories)
 └── tools-environment/
 ```
 
-Tên và vị trí thư mục có thể thay đổi. Toolchains xác minh Git origin và worktree thay vì chỉ dựa vào tên thư mục. Không tự clone repository.
+Directory names and locations can vary. Toolchains verifies the Git origin and worktree of each checkout. It discovers existing checkouts and leaves cloning to you.
 
-## 2. Automatic Setup — thiết lập lần đầu
+## 2. First-time automatic setup
 
-Mở terminal tại thư mục gốc của checkout `cirnet-toolchains`.
+Open a terminal at the root of the `cirnet-toolchains` checkout.
 
 **Windows (PowerShell)**
 
@@ -45,72 +45,71 @@ Mở terminal tại thư mục gốc của checkout `cirnet-toolchains`.
 bash ./setup.sh --auto
 ```
 
-Toolchains sẽ:
+Automatic setup runs in this order.
 
-1. Khởi tạo hoặc tái sử dụng client và dịch vụ nền.
-2. Xác định workspace và vị trí lưu trữ công cụ, yêu cầu lựa chọn nếu cần.
-3. Nhận diện các Git checkout của CIRNETLAB và tổng hợp yêu cầu từ manifest, lockfile được hỗ trợ và danh mục công cụ.
-4. Hiển thị kế hoạch để người dùng xem xét và xác nhận.
-5. Cấp phát các công cụ phù hợp, tái sử dụng gói đã xác minh và lưu trạng thái môi trường cho từng repository.
+1. Initialize or reuse the client and background service.
+2. Locate the workspace and tool storage. Ask you to select a location when needed.
+3. Identify CIRNETLAB Git checkouts and combine requirements from supported manifests, lockfiles, and the tool catalog.
+4. Show the plan for you to review and confirm.
+5. Provision the required tools, reuse verified packages, and record the environment state for each repository.
 
-Các công cụ chưa có trong danh mục, yêu cầu không tương thích hoặc điều kiện hệ thống còn thiếu sẽ được thông báo thay vì tự động cài đặt tùy ý.
+Toolchains reports tools outside the catalog, incompatible requirements, and missing system prerequisites for you to resolve. It reads supported manifests in each repository and its eligible modules. Results distinguish unconfigured checkouts, missing tools, and completed jobs. The workspace is fully ready only when all in-scope checkouts are ready.
 
-## 3. Công cụ được quản lý và vị trí lưu trữ
+## 3. Managed tools and storage
 
-| Nhóm | Công cụ | Vị trí mặc định hoặc ưu tiên |
+| Tier | Tools | Default or preferred storage |
 | --- | --- | --- |
-| Development | Git, PowerShell, CMake, Rust/Rustup/Cargo, Go, Node.js/npm, Python/pip, Qt theo nhu cầu và danh mục của từng nền tảng | Kho phát triển cấp người dùng |
-| Testing & Benchmark | ESLint, Vitest, Playwright/Chromium, LLVM, cargo-llvm-cov, cargo-audit | Kho kiểm thử trong `tools-environment/` |
-| System Prerequisites | MSVC x64, Windows SDK và các gói hệ thống Linux cần thiết | Do người dùng cài đặt riêng; Toolchains nhận diện và kiểm tra |
+| Development | Git, PowerShell, CMake, Rust/Rustup/Cargo, Go, Node.js/npm, Python/pip, and Qt, as required and available in each platform's catalog | User-level development storage |
+| Testing and Benchmarking | ESLint, Vitest, Playwright/Chromium, LLVM, cargo-llvm-cov, and cargo-audit | Testing storage in `tools-environment/` |
+| System prerequisites | MSVC x64, the Windows SDK, and required Linux system packages | Installed separately by the user, then detected and verified by Toolchains |
 
-Clippy và các thành phần LLVM của Rust do Rustup quản lý cùng toolchain Rust. Qt dùng lại SDK tương thích; nếu cần installer, phải xem xét giấy phép và phê duyệt riêng. Không phải mọi công cụ đều được cài trong mỗi lần setup.
+Rustup manages Clippy and Rust's LLVM components with the Rust toolchain. Toolchains reuses a compatible Qt SDK when available. If Qt requires an installer, review the license and approve the installation separately. Setup provisions tools according to the reviewed requirements.
 
-- Windows: trạng thái/client tại `%LOCALAPPDATA%\CIRNETLAB\Toolchains`; kho phát triển mặc định tại `%LOCALAPPDATA%\CIRNETLAB\DevelopmentTools`.
-- Auto đọc các manifest được hỗ trợ trong kho và các module phù hợp. Kết quả báo riêng checkout chưa cấu hình, công cụ còn thiếu và tác vụ hoàn tất. Chỉ báo workspace sẵn sàng đầy đủ khi mọi checkout trong phạm vi đều đạt.
-- Ubuntu: client, trạng thái và kho phát triển dưới `${XDG_DATA_HOME:-$HOME/.local/share}/cirnetlab/toolchains/linux-x64`.
-- Kho kiểm thử: thư mục `tools-environment` được chọn; công cụ nằm dưới `.cirnet-toolchains` (Linux có thư mục nền tảng `linux-x64`).
+- **Windows** uses `%LOCALAPPDATA%\CIRNETLAB\Toolchains` for the client and state by default and `%LOCALAPPDATA%\CIRNETLAB\DevelopmentTools` for development tools.
+- **Ubuntu** uses `${XDG_DATA_HOME:-$HOME/.local/share}/cirnetlab/toolchains/linux-x64` for the client, state, and development tools.
+- **Testing storage** uses `.cirnet-toolchains` inside the selected `tools-environment` directory, with a `linux-x64` subdirectory on Linux.
 
-Toolchains ưu tiên đường dẫn chỉ định, cấu hình đã lưu, vị trí liền kề và lựa chọn của người dùng. Nếu cần chỉ định lại `tools-environment` khi đổi máy hoặc di chuyển ổ đĩa, chạy:
+Toolchains checks explicit paths first, then saved settings and adjacent directories, and prompts for a selection when needed. To point to an existing `tools-environment` after moving to another machine or drive, pass the paths explicitly.
 
-**Windows — ví dụ workspace trên ổ E**
+**Windows workspace on drive E**
 
 ```powershell
 .\Setup.ps1 -Auto -WorkspaceRoot "E:\ALL_PROJECTS\LUAN_VAN_TOT_NGHIEP\REPO" -TestingRoot "E:\ALL_PROJECTS\LUAN_VAN_TOT_NGHIEP\tools-environment"
 ```
 
-**Ubuntu — ví dụ workspace trong thư mục người dùng**
+**Ubuntu workspace in the home directory**
 
 ```bash
 bash ./setup.sh --auto --workspace-root "$HOME/CIRNETLAB/REPO" --testing-root "$HOME/CIRNETLAB/tools-environment"
 ```
 
-## 4. Quản lý bằng CIRNET CLI
+## 4. Manage the workspace with CIRNET CLI
 
-Sau khi bootstrap thành công, sử dụng [CIRNET CLI](https://github.com/cirnetlab/cirnet-cli) (`cnl`) để quản lý hằng ngày. Nếu chưa có `cnl`, build theo [hướng dẫn CIRNET CLI](https://github.com/cirnetlab/cirnet-cli/blob/master/docs/en/commands.md) bằng môi trường Rust phù hợp, rồi gọi executable trực tiếp hoặc đưa vào PATH theo nhu cầu.
+After bootstrapping, use [CIRNET CLI](https://github.com/cirnetlab/cirnet-cli) (`cnl`) for day-to-day management. If you need to build `cnl`, follow the [CIRNET CLI guide](https://github.com/cirnetlab/cirnet-cli/blob/master/docs/en/commands.md) with a compatible Rust environment. You can then run the executable directly or add it to your PATH.
 
 ```text
 cnl tools workspace --auto
 ```
 
-Lệnh này thực hiện lại quy trình khám phá, xem trước, xác nhận và thiết lập môi trường workspace. Sử dụng khi thêm repository, thay đổi yêu cầu công cụ hoặc cần cập nhật môi trường.
+This command repeats workspace discovery, preview, confirmation, and setup. Use it when you add a repository, change tool requirements, or need to update the workspace environment.
 
-| Lệnh | Chức năng |
+| Command | Purpose |
 | --- | --- |
-| `cnl tools workspace` | Xem trước nhu cầu công cụ của workspace mà không cài đặt. |
-| `cnl tools status` | Kiểm tra trạng thái dịch vụ nền. |
-| `cnl tools inventory` | Xem danh sách công cụ được nhận diện. |
-| `cnl tools storage` | Kiểm tra vị trí các kho lưu trữ. |
-| `cnl tools diagnose` | Chẩn đoán client và môi trường. |
-| `cnl tools jobs` | Xem danh sách tác vụ. |
-| `cnl tools job <id>` | Xem trạng thái một tác vụ. |
-| `cnl tools logs <id>` | Xem nhật ký tác vụ. |
-| `cnl tools cancel <id>` | Yêu cầu hủy tác vụ. |
+| `cnl tools workspace` | Preview workspace tool requirements without installing tools. |
+| `cnl tools status` | Check the background service status. |
+| `cnl tools inventory` | List detected tools. |
+| `cnl tools storage` | Inspect storage locations. |
+| `cnl tools diagnose` | Diagnose the client and environment. |
+| `cnl tools jobs` | List jobs. |
+| `cnl tools job <id>` | Check a job's status. |
+| `cnl tools logs <id>` | View a job's logs. |
+| `cnl tools cancel <id>` | Request job cancellation. |
 
-Có thể quản lý qua giao diện terminal bằng `cnl tui`, chọn **Tools & Environments**.
+For a terminal interface, run `cnl tui` and select **Tools & Environments**.
 
-### Thiết lập và sử dụng môi trường của một repository
+### Set up and use a repository environment
 
-Thay `<checkout>` bằng đường dẫn checkout thực tế; thay `<fingerprint>` bằng mã trả về từ bước preview.
+Replace `<checkout>` with the checkout path and `<fingerprint>` with the fingerprint returned by the preview.
 
 ```text
 cnl tools resolve --repository <checkout>
@@ -118,35 +117,35 @@ cnl tools preview --repository <checkout> setup
 cnl tools setup --repository <checkout> --preview-id <fingerprint>
 ```
 
-Nếu repository cần Rust, có thể chạy Cargo trong môi trường đã phân giải:
+If the repository requires Rust, you can run Cargo in the resolved environment.
 
 ```text
 cnl tools exec --repository <checkout> -- cargo --version
 ```
 
-Các lệnh build và verify tương thích của CIRNET CLI hỗ trợ tùy chọn `--managed-tools`. Toolchains cung cấp môi trường; repository sở hữu quy trình build và kiểm thử. Không cần thêm tất cả công cụ vào PATH toàn cục.
+Compatible CIRNET CLI build and verification commands accept `--managed-tools`. The repository defines its own build and test procedures. Toolchains supplies the environment without requiring you to add every tool to the global PATH.
 
-## 6. Kiểm tra, sửa chữa và sử dụng ngoại tuyến
+## 5. Verify, repair, and work offline
 
-Sau khi đã khởi tạo client tương thích và có Git, có thể xem trước nhu cầu ngoại tuyến mà không thay đổi kho:
+With a compatible client initialized and Git available, preview offline requirements without modifying storage.
 
 ```text
 cnl tools workspace --offline
 ```
 
-Để thiết lập bằng các gói đã có, thực hiện `cnl tools workspace --auto --offline` và xác nhận kế hoạch. Nếu thiếu tài nguyên đã xác minh, Toolchains sẽ báo trở ngại.
+To set up the workspace using cached packages, run `cnl tools workspace --auto --offline` and confirm the plan. Toolchains reports any missing verified resources that block setup.
 
-Khi công cụ bị hỏng:
+To repair a damaged tool, preview the repair and submit it with the returned fingerprint.
 
 ```text
 cnl tools preview --repository <checkout> repair
 cnl tools repair --repository <checkout> --preview-id <fingerprint>
 ```
 
-Với tác vụ gián đoạn, xem lại nhật ký, tạo preview mới cho thao tác ban đầu với cùng tùy chọn, rồi chạy `cnl tools recover <id> --preview-id <fingerprint>`. Không sử dụng fingerprint cũ sau khi thay đổi cấu hình hay kho lưu trữ.
+For an interrupted job, review its logs and generate a fresh preview of the original operation with the same options. Then run `cnl tools recover <id> --preview-id <fingerprint>`. Generate a new fingerprint after changing configuration or storage.
 
-Nếu tác vụ báo `blocked`, kiểm tra điều kiện còn thiếu. Với installer hoặc giấy phép cần phê duyệt (ví dụ Qt), chỉ gửi kế hoạch đã xem xét với `--allow-installer` khi đã chấp thuận điều khoản và điều kiện cài đặt. Không bỏ qua kiểm tra tính toàn vẹn của gói.
+If a job reports `blocked`, check the missing prerequisites. When a tool such as Qt requires installer or license approval, accept the applicable terms and installation conditions before submitting the reviewed plan with `--allow-installer`. Package integrity checks still apply.
 
-[English guide](docs/en/index.md) · [Hướng dẫn tiếng Việt](docs/vi/index.md) · [Changelog](CHANGELOG.md) · [Licensing](LICENSING.md)
+[English guide](docs/en/index.md) · [Vietnamese guide](docs/vi/index.md) · [Changelog](CHANGELOG.md) · [Licensing](LICENSING.md)
 
-[CI native và gói phát hành](docs/vi/index.md#ci-native-và-gói-phát-hành) · [Native CI and release artifacts](docs/en/index.md#native-ci-and-release-artifacts)
+[Native CI and release artifacts](docs/en/index.md#native-ci-and-release-artifacts) · [Native CI and release artifacts in Vietnamese](docs/vi/index.md#ci-native-và-gói-phát-hành)
