@@ -712,7 +712,7 @@ fn rust_package(
 
 fn owner_action(tool: &str) -> &'static str {
     match tool {
-        "msvc" => "Install the Visual Studio 2022 x64 C++ Build Tools workload.",
+        "msvc" => "Install the Visual Studio 2022 or 2026 x64 C++ Build Tools workload.",
         "windows-sdk" => {
             "Install an x64 Windows SDK with C++ headers, libraries, rc.exe and mt.exe."
         }

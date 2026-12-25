@@ -153,6 +153,13 @@ try {
     Assert-Smoke (($cliVersion -join ' ') -match [regex]::Escape($cmakeVersion)) 'CLI did not execute the resolved CMake.'
     $resolved = Send-Request @{action = 'resolve'; repository = $Testing; revision = $env:TESTING_REVISION; verification = $true} 'testing-resolution'
     Assert-Smoke (!$resolved.missing.Count) "Testing requirements missing: $($resolved.missing.Keys -join ', ')"
+    if ($IsWindows) {
+        $compiler = @($resolved.tools | Where-Object tool -ceq 'msvc')
+        $linker = @($resolved.tools | Where-Object tool -ceq 'msvc-link')
+        Assert-Smoke ($compiler.Count -eq 1 -and $linker.Count -eq 1 -and
+            $compiler[0].version -ceq $linker[0].version -and
+            [IO.Path]::GetDirectoryName($compiler[0].executable) -ieq [IO.Path]::GetDirectoryName($linker[0].executable)) 'Testing requires a matching MSVC compiler and linker.'
+    }
     $rustc = @($resolved.tools | Where-Object tool -ceq 'rustc')
     Assert-Smoke ($rustc.Count -eq 1) 'Expected one reviewed Rust compiler for Testing.'
     $engine = $rustc[0].executable -replace '^\\\\\?\\',''

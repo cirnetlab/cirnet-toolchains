@@ -8,7 +8,7 @@ Toolchains tự động phát hiện nhu cầu công cụ của workspace, tái 
 
 | Hệ điều hành | Điều kiện cần chuẩn bị |
 | --- | --- |
-| Windows x64 | Windows PowerShell 5.1 trở lên; Visual Studio 2022 C++ Build Tools (MSVC x64) và Windows SDK nếu build từ mã nguồn hoặc cần biên dịch C++. |
+| Windows x64 | Windows PowerShell 5.1 trở lên; Visual Studio 2022 hoặc 2026 C++ Build Tools (MSVC x64) và Windows SDK nếu build từ mã nguồn hoặc cần biên dịch C++. |
 | Ubuntu 24.04 hoặc 26.04 LTS x64 | Bash; trình biên dịch và các thư viện hệ thống cần thiết nếu build từ mã nguồn. Xem [hướng dẫn Linux](docs/vi/index.md#thiết-lập-workspace-tự-động). |
 
 Chạy bằng tài khoản người dùng thông thường. Nếu có client dựng sẵn đã được xác minh độc lập bằng SHA-256, có thể bootstrap mà không cần cài Rust trước. Các điều kiện hệ thống phục vụ build dự án vẫn phải được đáp ứng.

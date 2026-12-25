@@ -169,8 +169,8 @@ function Install-PinnedRust([string]$Channel, [string[]]$Components) {
     if ($Channel -notmatch '^\d+\.\d+\.\d+$') { throw 'A numeric Rust channel is required for automatic setup.' }
     if ($Offline) { throw 'Provision the selected Rust toolchain before running offline setup.' }
     $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
-    if (![IO.File]::Exists($vswhere) -or !(& $vswhere -latest -products '*' -version '[17.0,18.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)) {
-        throw 'Install Visual Studio 2022 C++ Build Tools and the Windows SDK in the publisher installer, then rerun Setup.ps1.'
+    if (![IO.File]::Exists($vswhere) -or !(& $vswhere -latest -products '*' -version '[17.0,19.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath)) {
+        throw 'Install Visual Studio 2022 or 2026 C++ Build Tools and the Windows SDK in the publisher installer, then rerun Setup.ps1.'
     }
     if ([bool]$Rustup -ne [bool]$RustupSha256) { throw 'Specify both Rustup and RustupSha256.' }
     $pin = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'registry/bootstrap.json') | ConvertFrom-Json
@@ -346,7 +346,7 @@ try {
             if ($env:VSCMD_ARG_TGT_ARCH -ne 'x64') {
                 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
                 if (!(Test-Path -LiteralPath $vswhere -PathType Leaf)) { throw 'Install the x64 MSVC Build Tools and Windows SDK or use a verified prebuilt executable.' }
-                $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+                $vs = & $vswhere -latest -products '*' -version '[17.0,19.0)' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
                 if (!$vs) { throw 'An x64 MSVC Build Tools installation is required for source bootstrap.' }
                 $dev = Join-Path $vs 'Common7/Tools/VsDevCmd.bat'
                 if (![IO.File]::Exists($dev)) { throw 'Visual Studio Build Tools is missing Common7/Tools/VsDevCmd.bat.' }

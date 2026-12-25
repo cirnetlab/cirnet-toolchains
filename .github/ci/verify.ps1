@@ -45,7 +45,7 @@ if ($Stage -eq 'Host') {
         $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
         $details.administrator = $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
         $vswhere = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Microsoft Visual Studio/Installer/vswhere.exe'
-        $vs = Invoke-Logged 'vswhere' $vswhere @('-latest','-products','*','-requires',
+        $vs = Invoke-Logged 'vswhere' $vswhere @('-latest','-products','*','-version','[17.0,19.0)','-requires',
             'Microsoft.VisualStudio.Component.VC.Tools.x86.x64','-property','installationPath') | Select-Object -Last 1
         Require (![string]::IsNullOrWhiteSpace($vs)) 'BLOCKED: Visual Studio x64 C++ tools are unavailable.'
         $msvc = Join-Path $vs 'VC/Tools/MSVC'

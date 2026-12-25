@@ -13,9 +13,10 @@ use crate::{
 fn visual_studio(program_files: &Path, component: Option<&str>) -> Vec<PathBuf> {
     let vswhere = program_files.join("Microsoft Visual Studio/Installer/vswhere.exe");
     let mut probe = Command::new(vswhere);
-    probe.args(["-products", "*", "-version", "[17.0,18.0)"]);
+    probe.args(["-products", "*", "-version", "[17.0,19.0)"]);
     if let Some(component) = component {
-        probe.args(["-latest", "-requires", component]);
+        // An older instance may be the only one with the requested toolset.
+        probe.args(["-sort", "-requires", component]);
     }
     probe.args(["-property", "installationPath", "-utf8"]);
     let Ok(data) = capture(&mut probe, 16 * 1024) else {
@@ -70,15 +71,17 @@ impl Kit {
     }
 
     fn msvc(&mut self, program_files: &Path, requirement: &Requirement) {
-        let Some(vs) = visual_studio(
+        for vs in visual_studio(
             program_files,
             Some("Microsoft.VisualStudio.Component.VC.Tools.x86.x64"),
-        )
-        .into_iter()
-        .next() else {
-            return;
-        };
-        let vc = vs.join("VC");
+        ) {
+            if self.try_msvc(&vs.join("VC"), requirement) {
+                return;
+            }
+        }
+    }
+
+    fn try_msvc(&mut self, vc: &Path, requirement: &Requirement) -> bool {
         let preferred =
             fs::read_to_string(vc.join("Auxiliary/Build/Microsoft.VCToolsVersion.default.txt"))
                 .ok()
@@ -91,11 +94,9 @@ impl Kit {
         {
             candidates[..=index].rotate_right(1);
         }
-        for (version, toolset) in candidates {
-            if requirement.accepts(&version) && self.select_msvc(&vc, &toolset, &version) {
-                break;
-            }
-        }
+        candidates.into_iter().any(|(version, toolset)| {
+            requirement.accepts(&version) && self.select_msvc(vc, &toolset, &version)
+        })
     }
 
     fn select_msvc(&mut self, vc: &Path, toolset: &Path, version: &str) -> bool {
@@ -308,4 +309,35 @@ fn identity(tool: &str, path: &Path, version: &str) -> Option<Identity> {
         package_sha256: None,
         entrypoints: BTreeMap::new(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn msvc_requires_a_complete_matching_x64_toolset() {
+        let root = tempfile::tempdir().unwrap();
+        let vc = root.path().join("VC");
+        let toolset = vc.join("Tools/MSVC/14.50.35717");
+        for file in [
+            "include/vcruntime.h",
+            "lib/x64/libcmt.lib",
+            "bin/Hostx64/x64/cl.exe",
+        ] {
+            let path = toolset.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, file).unwrap();
+        }
+        let mut kit = Kit::default();
+        assert!(!kit.try_msvc(&vc, &Requirement::default()));
+        fs::write(toolset.join("bin/Hostx64/x64/link.exe"), "link").unwrap();
+        let mut pinned = Requirement::default();
+        pinned.exact = Some("14.44.35207".into());
+        assert!(!kit.try_msvc(&vc, &pinned));
+        assert!(kit.tools.is_empty() && kit.paths.is_empty() && kit.variables.is_empty());
+        assert!(kit.try_msvc(&vc, &Requirement::default()));
+        assert_eq!(kit.tools["msvc"].version, "14.50.35717");
+        assert_eq!(kit.tools["msvc-link"].version, "14.50.35717");
+    }
 }
