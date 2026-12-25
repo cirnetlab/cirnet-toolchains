@@ -2,6 +2,12 @@
 
 [Tiếng Việt](../vi/index.md) · [README](../../README.md)
 
+## Production platforms
+
+Windows x64 and Ubuntu 26.04 LTS x64 are the officially accepted production platforms.
+
+The Linux bootstrap continues to accept Ubuntu 24.04 LTS x64 for compatibility. Production support for Ubuntu 24.04 remains unverified.
+
 ## Automatic workspace setup
 
 Run setup from the Toolchains checkout as a standard user.
@@ -42,7 +48,7 @@ Cargo source reuse requires the receipt to match the configured package version,
 
 Setup, Repair and Update can complete an LLVM distribution from a compatible catalog package of the same or a newer version, including its build revision. A lower version is left unselected and missing companion tools remain pending.
 
-On Ubuntu 24.04 and 26.04 LTS x64, setup uses `${XDG_DATA_HOME:-$HOME/.local/share}/cirnetlab/toolchains/linux-x64` for the client, service state and development tools. Select an existing `tools-environment` with `--testing-root` or `CIRNET_TOOLCHAINS_TESTING_ROOT`. Setup can reuse the saved or adjacent directory or offer an adjacent default when first run in a terminal. Linux testing artifacts stay in `.cirnet-toolchains/linux-x64` inside that directory. Windows continues using its existing LocalAppData and testing storage layout. Use the platform's explicit storage selection when relocating a retained environment.
+On Ubuntu, setup uses `${XDG_DATA_HOME:-$HOME/.local/share}/cirnetlab/toolchains/linux-x64` for the client, service state and development tools. Select an existing `tools-environment` with `--testing-root` or `CIRNET_TOOLCHAINS_TESTING_ROOT`. Setup can reuse the saved or adjacent directory or offer an adjacent default when first run in a terminal. Linux testing artifacts stay in `.cirnet-toolchains/linux-x64` inside that directory. Windows continues using its existing LocalAppData and testing storage layout. Use the platform's explicit storage selection when relocating a retained environment.
 
 On Ubuntu, Toolchains reuses compatible Git, Python and Qt installations. The catalog also includes a pinned upstream Git source build, a relocatable CPython distribution with pip from Astral, and the Qt Company Online Installer for a Linux x64 Qt kit. An approved source build of Git needs make, a C compiler and the Ubuntu curl, OpenSSL, zlib and expat development libraries. Qt needs the system graphics development libraries and may need an existing Qt account session. Approve a source build or licensed installer separately, using the repository plan with `cnl tools setup --preview-id HASH --allow-installer`. Toolchains leaves privileged package installation to the owner. Offline mode can use a verified cached Git archive or a compatible existing Qt kit. Source bootstrap needs a native compiler. Use `--prebuilt FILE --sha256 HASH` for a reviewed executable or its HTTPS artifact.
 
@@ -134,4 +140,4 @@ Each job checks formatting, runs locked Clippy with warnings denied, runs the Ru
 
 Successful jobs on `master` upload one release artifact per target. Each download contains a ZIP with the executable and license, `verification.json` with source and consumer revisions, environment, executable SHA-256 and verification results, and `SHA256SUMS` covering the ZIP and metadata. The ZIP uses fixed entry modes, order and timestamps derived from the commit. Rebuild from the recorded revision with the pinned Rust toolchain, lockfiles and recorded runner image and SDK. Binary equality across different compiler, SDK or runner versions is outside that reproducibility contract. Use `sha256sum -c SHA256SUMS` on Ubuntu or `Get-FileHash -Algorithm SHA256` on Windows before using the executable with the matching source checkout.
 
-Pull requests run the same checks and upload diagnostics. Only successful jobs on trusted `master` runs save shared caches and upload release candidates. Treat the candidate as ready only after both native jobs pass for the same revision.
+Pull requests run the same checks and upload diagnostics. Only successful jobs on trusted `master` runs save shared caches and upload release candidates. Production acceptance requires both native CI jobs to pass for the same revision on Windows x64 and Ubuntu 26.04 LTS x64.

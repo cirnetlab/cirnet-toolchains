@@ -2,6 +2,12 @@
 
 [English](../en/index.md) · [README](../../README.md)
 
+## Nền tảng vận hành chính thức
+
+Windows x64 và Ubuntu 26.04 LTS x64 là hai nền tảng được nghiệm thu chính thức để vận hành.
+
+Bootstrap Linux vẫn chấp nhận Ubuntu 24.04 LTS x64 để duy trì khả năng tương thích. Khả năng vận hành trên Ubuntu 24.04 chưa được xác minh.
+
 ## Thiết lập workspace tự động
 
 Chạy lệnh từ checkout Toolchains bằng tài khoản người dùng tiêu chuẩn.
@@ -42,7 +48,7 @@ Trên Windows, Toolchains dùng `vswhere` để tìm Visual Studio 2022 và 2026
 
 Setup, Repair và Update có thể bổ sung thành phần LLVM từ gói tương thích trong danh mục có phiên bản bằng hoặc mới hơn, tính cả số bản dựng. Toolchains bỏ qua gói có phiên bản thấp hơn và báo các thành phần vẫn còn thiếu.
 
-Trên Ubuntu 24.04 và 26.04 LTS x64, setup lưu client, trạng thái dịch vụ và công cụ phát triển trong `${XDG_DATA_HOME:-$HOME/.local/share}/cirnetlab/toolchains/linux-x64`. Chọn `tools-environment` hiện có qua `--testing-root` hoặc `CIRNET_TOOLCHAINS_TESTING_ROOT`. Setup có thể dùng đường dẫn đã lưu, thư mục liền kề hoặc đề xuất thư mục mặc định trong lần chạy đầu ở terminal. Artifact kiểm thử Linux nằm trong `.cirnet-toolchains/linux-x64` của thư mục đó. Windows tiếp tục dùng LocalAppData và bố cục kho kiểm thử hiện có. Khi di chuyển kho được giữ lại, chỉ định vị trí trên nền tảng tương ứng.
+Trên Ubuntu, setup lưu client, trạng thái dịch vụ và công cụ phát triển trong `${XDG_DATA_HOME:-$HOME/.local/share}/cirnetlab/toolchains/linux-x64`. Chọn `tools-environment` hiện có qua `--testing-root` hoặc `CIRNET_TOOLCHAINS_TESTING_ROOT`. Setup có thể dùng đường dẫn đã lưu, thư mục liền kề hoặc đề xuất thư mục mặc định trong lần chạy đầu ở terminal. Artifact kiểm thử Linux nằm trong `.cirnet-toolchains/linux-x64` của thư mục đó. Windows tiếp tục dùng LocalAppData và bố cục kho kiểm thử hiện có. Khi di chuyển kho được giữ lại, chỉ định vị trí trên nền tảng tương ứng.
 
 Trên Ubuntu, Toolchains dùng lại bản cài Git, Python và Qt tương thích. Danh mục cũng có mã nguồn Git đã ghim, bản CPython có pip của Astral có thể di chuyển, và Qt Online Installer của Qt Company cho bộ Qt Linux x64. Build Git từ mã nguồn đã duyệt cần make, trình biên dịch C và các thư viện phát triển curl, OpenSSL, zlib và expat của Ubuntu. Qt cần thư viện đồ họa của hệ thống và có thể cần phiên tài khoản Qt. Duyệt riêng build từ mã nguồn hoặc trình cài có giấy phép bằng kế hoạch của kho mã với `cnl tools setup --preview-id HASH --allow-installer`. Chủ dự án quản lý việc cài gói cần đặc quyền. Chế độ ngoại tuyến có thể dùng archive Git đã xác minh trong cache hoặc bộ Qt tương thích hiện có. Bootstrap từ mã nguồn cần trình biên dịch gốc. Dùng `--prebuilt FILE --sha256 HASH` với tệp thực thi đã rà soát hoặc artifact HTTPS tương ứng.
 
@@ -134,4 +140,4 @@ Mỗi job kiểm tra định dạng, chạy Clippy với lockfile và từ chố
 
 Mỗi job đạt trên `master` tải lên một gói phát hành riêng theo target. Gói chứa ZIP gồm chương trình và giấy phép, `verification.json` ghi revision của mã nguồn và các thành phần tích hợp, môi trường, SHA-256 của chương trình và kết quả xác minh, cùng `SHA256SUMS` cho ZIP và tệp metadata. Thứ tự, quyền và thời gian trong ZIP được cố định theo commit. Dựng lại từ revision đã ghi với bản Rust, lockfile, image runner và SDK tương ứng. Phạm vi tái lập chỉ áp dụng với cùng môi trường biên dịch đã ghi. Kiểm tra checksum bằng `sha256sum -c SHA256SUMS` trên Ubuntu hoặc `Get-FileHash -Algorithm SHA256` trên Windows trước khi dùng chương trình với checkout mã nguồn tương ứng.
 
-Pull request chạy cùng bộ kiểm tra và tải lên gói chẩn đoán. Chỉ job đạt trên `master` mới lưu cache dùng chung và tải lên gói phát hành ứng viên. Chỉ xác nhận ứng viên sẵn sàng khi cả hai job native đều đạt cho cùng revision.
+Pull request chạy cùng bộ kiểm tra và tải lên gói chẩn đoán. Chỉ job đạt trên `master` mới lưu cache dùng chung và tải lên gói phát hành ứng viên. Để nghiệm thu vận hành, cả hai job CI native trên Windows x64 và Ubuntu 26.04 LTS x64 phải đạt cho cùng revision.
