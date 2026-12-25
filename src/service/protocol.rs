@@ -33,7 +33,7 @@ pub enum Action {
         repository: Option<PathBuf>,
     },
     TierInventory {
-        tier: Option<crate::registry::Tier>,
+        tier: Option<crate::resolution::registry::Tier>,
     },
     Storage {
         development_root: Option<PathBuf>,

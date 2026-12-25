@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 
 const INPUT_LIMIT: usize = 128 * 1024;
 const OUTPUT_LIMIT: usize = 1024 * 1024;
-const CAPTURE_LIMIT: usize = crate::source::MAX_INPUT;
+const CAPTURE_LIMIT: usize = crate::resolution::source::MAX_INPUT;
 const IO_POLL: Duration = Duration::from_millis(10);
 const POLL: Duration = Duration::from_millis(40);
 
@@ -157,7 +157,7 @@ fn execute(
     merge_stderr: bool,
     log: &mut impl Write,
 ) -> Result<ExitStatus> {
-    crate::provision::checkpoint(stop)?;
+    crate::provisioning::provision::checkpoint(stop)?;
     let deadline = Instant::now() + timeout;
     let directory = match command.get_current_dir() {
         Some(directory) => directory.to_owned(),
@@ -215,7 +215,7 @@ fn execute(
         set_nonblocking(control.as_raw_fd())?;
         let mut pending = input.as_slice();
         loop {
-            crate::provision::checkpoint(stop)?;
+            crate::provisioning::provision::checkpoint(stop)?;
             ensure!(Instant::now() < deadline, "Provider or probe timed out");
             if let Some(status) = child.try_wait()? {
                 return Ok(status);
@@ -273,7 +273,7 @@ fn set_nonblocking(fd: RawFd) -> io::Result<()> {
 #[doc(hidden)]
 pub fn supervise(parent: &str, locks: &[String]) -> Result<()> {
     ensure!(
-        !crate::pipe::current_token_is_elevated()?,
+        !crate::service::transport::current_token_is_elevated()?,
         "Provider workers require an ordinary user"
     );
     let parent: i32 = parent.parse()?;

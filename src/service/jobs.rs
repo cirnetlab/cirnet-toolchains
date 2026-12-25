@@ -14,10 +14,20 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use super::{
+    protocol::{
+        Action, MAX_FRAME, Operation, Profile, Reply, Request, VERSION, WorkspacePage,
+        WorkspaceSection,
+    },
+    transport,
+};
+#[cfg(target_os = "linux")]
+use crate::provisioning::linux_worker;
 use crate::{
-    protocol::{Action, MAX_FRAME, Operation, Profile, Reply, WorkspacePage, WorkspaceSection},
-    provision::{self, Plan},
-    registry::{Environment, NoToolRequirements, Registry, UnsupportedRequirements},
+    provisioning::provision::{self, Plan},
+    resolution::registry::{
+        Config, Environment, NoToolRequirements, Registry, UnsupportedRequirements,
+    },
     store::{Root, read_json, write_json},
 };
 
@@ -193,7 +203,7 @@ pub(crate) struct Manager {
 impl Manager {
     pub fn open(root: Root) -> Result<Arc<Self>> {
         #[cfg(target_os = "linux")]
-        let _provider = crate::linux_worker::recovery_lock(&root)?;
+        let _provider = linux_worker::recovery_lock(&root)?;
         let dir = root.path().join("jobs");
         fs::create_dir_all(&dir)?;
         ensure!(dir.canonicalize()? == dir, "Job journal must not redirect");
@@ -459,7 +469,7 @@ impl Manager {
                 "Wait for the provisioning queue to finish before selecting storage"
             );
             let config_path = self.root.path().join("config.json");
-            let mut config: crate::registry::Config = read_json(&config_path)?.unwrap_or_default();
+            let mut config: Config = read_json(&config_path)?.unwrap_or_default();
             let changed_testing = testing
                 .as_deref()
                 .map(Registry::storage_directory)
@@ -521,7 +531,7 @@ impl Manager {
                 )?;
             }
             // Store only owner configuration. Bundled package defaults are loaded on demand.
-            let mut config: crate::registry::Config = read_json(&config_path)?.unwrap_or_default();
+            let mut config: Config = read_json(&config_path)?.unwrap_or_default();
             config.development_root = proposed.config.development_root.clone();
             config.testing_root = proposed.config.testing_root.clone();
             config.managed_root = proposed.config.managed_root.clone();
@@ -884,13 +894,13 @@ impl Manager {
         #[cfg(target_os = "linux")]
         let _install_lock = _install_lock
             .map(|mut locks| {
-                locks.push(crate::linux_worker::recovery_lock(&self.root)?);
+                locks.push(linux_worker::recovery_lock(&self.root)?);
                 Ok::<_, anyhow::Error>(locks)
             })
             .transpose()?;
         #[cfg(target_os = "linux")]
         let _worker_locks =
-            crate::linux_worker::InstallLocks::borrow(_install_lock.as_deref().unwrap_or_default());
+            linux_worker::InstallLocks::borrow(_install_lock.as_deref().unwrap_or_default());
         let plan = provision::preview(&registry, &job.profile, job.operation, job.offline)?;
         if let Some(review) = &job.workspace_review {
             ensure!(
@@ -953,8 +963,7 @@ impl State {
     }
 }
 
-pub fn preview_request(request: crate::protocol::Request) -> crate::protocol::Reply {
-    use crate::protocol::VERSION;
+pub fn preview_request(request: Request) -> Reply {
     if request.version != VERSION {
         return Reply::failure(
             "unsupported_version",
@@ -963,7 +972,7 @@ pub fn preview_request(request: crate::protocol::Request) -> crate::protocol::Re
     }
     let result = (|| {
         ensure!(
-            !crate::pipe::current_token_is_elevated()?,
+            !transport::current_token_is_elevated()?,
             "Run Toolchains previews with a standard user token"
         );
         let state_root = Root::existing()?;
@@ -1266,7 +1275,6 @@ fn now() -> u64 {
 #[cfg(test)]
 mod workspace_tests {
     use super::*;
-    use crate::protocol::Reply;
 
     #[test]
     fn queued_job_journal_write_failure_is_terminal_in_memory() -> Result<()> {

@@ -28,11 +28,11 @@ use windows_sys::Win32::{
 use zip::ZipArchive;
 
 use crate::{
-    protocol::{Operation, Profile},
-    registry::{
+    resolution::registry::{
         Environment, Identity, Receipt, Registry, Requirement, exe_name, safe_relative,
         version_tuple,
     },
+    service::protocol::{Operation, Profile},
     store::{Root, digest, file_digest, write_json},
 };
 
@@ -436,8 +436,8 @@ pub(crate) fn preview(
                     )
             })
             .max_by(|left, right| {
-                crate::registry::version_order(&left.version)
-                    .cmp(&crate::registry::version_order(&right.version))
+                crate::resolution::registry::version_order(&left.version)
+                    .cmp(&crate::resolution::registry::version_order(&right.version))
                     .then_with(|| right.version.cmp(&left.version))
             })
             .cloned()
@@ -508,8 +508,8 @@ pub(crate) fn preview(
             }
             (Some(identity), Some(package))
                 if operation == Operation::Update
-                    && crate::registry::version_order(&package.version)
-                        > crate::registry::version_order(&identity.version) =>
+                    && crate::resolution::registry::version_order(&package.version)
+                        > crate::resolution::registry::version_order(&identity.version) =>
             {
                 ("install", Some(package))
             }
@@ -629,7 +629,7 @@ fn compatible_llvm_package(
     installed: Option<&str>,
     requirements: &std::collections::BTreeMap<String, Requirement>,
 ) -> bool {
-    use crate::registry::version_order;
+    use crate::resolution::registry::version_order;
     installed.is_none_or(|current| version_order(version) >= version_order(current))
         && ["clang-tidy", "llvm-cov"].iter().all(|tool| {
             requirements
@@ -661,9 +661,15 @@ fn rust_package(
         _ => return None,
     };
     let pin: serde_json::Value = serde_json::from_str(if cfg!(windows) {
-        include_str!("../registry/bootstrap.json")
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/registry/bootstrap.json"
+        ))
     } else {
-        include_str!("../registry/bootstrap-linux-x64.json")
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/registry/bootstrap-linux-x64.json"
+        ))
     })
     .ok()?;
     let artifact = Artifact {
@@ -1369,8 +1375,8 @@ fn finish_install(
     }
     #[cfg(target_os = "linux")]
     if tool == "qt" {
-        for file in
-            crate::registry::linux_qt_files(&binary).context("Qt kit lacks required modules")?
+        for file in crate::resolution::registry::linux_qt_files(&binary)
+            .context("Qt kit lacks required modules")?
         {
             let path = file
                 .strip_prefix(installed)
@@ -1987,7 +1993,7 @@ pub fn probe_worker() -> Result<i32> {
 #[cfg(windows)]
 fn worker_status() -> Result<std::process::ExitStatus> {
     ensure!(
-        !crate::pipe::current_token_is_elevated()?,
+        !crate::service::transport::current_token_is_elevated()?,
         "Provider workers require a standard user token"
     );
     let mut input = Vec::new();
@@ -2194,7 +2200,7 @@ fn supervise_windows(
 }
 
 #[cfg(target_os = "linux")]
-use crate::linux_worker::run;
+use crate::provisioning::linux_worker::run;
 
 #[cfg(test)]
 mod tests {
@@ -2347,13 +2353,15 @@ mod tests {
         const ROLE: &str = "CIRNET_TOOLCHAINS_TEST_WORKER_ROLE";
 
         fn fixture(role: &str) -> Result<Command> {
+            // The test harness lists module paths without the crate name.
+            let (_, module) = module_path!()
+                .split_once("::")
+                .context("Missing fixture module")?;
             let mut command = Command::new(std::env::current_exe()?);
             command
-                .args([
-                    "--exact",
-                    "provision::tests::windows_worker::fixture_process",
-                    "--nocapture",
-                ])
+                .arg("--exact")
+                .arg(format!("{module}::fixture_process"))
+                .arg("--nocapture")
                 .env(ROLE, role);
             Ok(command)
         }

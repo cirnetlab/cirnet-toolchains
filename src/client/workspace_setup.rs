@@ -11,9 +11,9 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 
 use crate::{
-    jobs::WorkspacePreviewChanged,
-    protocol::{Action, Reply, Request, WorkspacePage, WorkspaceSection},
-    registry::Registry,
+    resolution::registry::Registry,
+    service::jobs::WorkspacePreviewChanged,
+    service::protocol::{Action, Reply, Request, WorkspacePage, WorkspaceSection},
     store::{Root, read_json, write_json},
 };
 
@@ -112,7 +112,7 @@ fn wait_for_job(root: &Root, id: u64) -> Result<Value> {
 }
 
 fn bootstrap_git(root: &Root, offline: bool) -> Result<()> {
-    use crate::protocol::{Operation, Profile};
+    use crate::service::protocol::{Operation, Profile};
 
     let repository = root.path().join("bootstrap/discovery-prerequisites");
     fs::create_dir_all(&repository)?;
@@ -166,7 +166,7 @@ fn bootstrap_git(root: &Root, offline: bool) -> Result<()> {
 
 pub fn run(args: &[String]) -> Result<()> {
     ensure!(
-        !crate::pipe::current_token_is_elevated()?,
+        !crate::service::transport::current_token_is_elevated()?,
         "Run Toolchains as an ordinary user"
     );
     let mut explicit = None;

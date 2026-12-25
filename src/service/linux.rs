@@ -18,12 +18,12 @@ use tokio::{
     time::{Instant, sleep},
 };
 
-use crate::{
+use super::{
     ipc::{CONNECT_LIMIT, MAX_CLIENTS, exchange, idle_limit, reply_to},
     jobs::Manager,
     protocol::{Action, Reply, Request},
-    store::{Root, digest, file_digest},
 };
+use crate::store::{Root, digest, file_digest};
 
 fn uid() -> u32 {
     // SAFETY: geteuid has no arguments or process side effects.

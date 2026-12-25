@@ -6,7 +6,7 @@ use std::{
 };
 
 use crate::{
-    registry::{Identity, Requirement, version_order, version_tuple},
+    resolution::registry::{Identity, Requirement, version_order, version_tuple},
     store::{capture, file_digest},
 };
 

@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- Group Rust source by client, resolution, provisioning, and service responsibilities while preserving the public API and IPC protocol.
+
 - Establish Windows x64 and Ubuntu 26.04 LTS x64 as the production acceptance platforms. Retain Ubuntu 24.04 LTS x64 bootstrap compatibility with production support unverified.
 
 - Detect Visual Studio 2026 as well as 2022 in Windows bootstrap, CI and managed resolution. Check older installations when the newest lacks a compatible x64 MSVC toolset and verify the compiler/linker pair in the Testing smoke test.

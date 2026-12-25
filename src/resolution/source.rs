@@ -32,7 +32,7 @@ fn module_input(name: &str, inputs: &[&str]) -> bool {
         && MODULE_CONTAINERS.contains(&parts[0])
         && inputs.contains(parts.last().unwrap())
         && parts[..parts.len() - 1].iter().all(|part| module_dir(part))
-        && crate::registry::safe_relative(Path::new(name))
+        && crate::resolution::registry::safe_relative(Path::new(name))
 }
 
 fn module_dir(name: &str) -> bool {

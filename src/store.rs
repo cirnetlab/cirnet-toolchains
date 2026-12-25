@@ -191,11 +191,11 @@ pub(crate) fn capture_timed(
 ) -> Result<(std::process::ExitStatus, Vec<u8>)> {
     #[cfg(all(windows, not(test)))]
     {
-        crate::provision::capture_windows(command, timeout, limit, merge_stderr)
+        crate::provisioning::provision::capture_windows(command, timeout, limit, merge_stderr)
     }
     #[cfg(all(target_os = "linux", not(test)))]
     {
-        crate::linux_worker::capture(command, timeout, limit, merge_stderr)
+        crate::provisioning::linux_worker::capture(command, timeout, limit, merge_stderr)
     }
     #[cfg(any(not(any(windows, target_os = "linux")), test))]
     capture_direct(command, timeout, limit, merge_stderr)

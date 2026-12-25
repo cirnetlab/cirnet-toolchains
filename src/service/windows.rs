@@ -41,12 +41,12 @@ use windows_sys::Win32::{
     },
 };
 
-use crate::{
+use super::{
     ipc::{CONNECT_LIMIT, MAX_CLIENTS, exchange, idle_limit, reply_to},
     jobs::Manager,
     protocol::{Action, Reply, Request, VERSION},
-    store::{Root, digest, file_digest},
 };
+use crate::store::{Root, digest, file_digest};
 
 struct Handle(HANDLE);
 

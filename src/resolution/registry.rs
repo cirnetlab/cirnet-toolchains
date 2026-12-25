@@ -11,7 +11,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    source::{Source, local_origin},
+    resolution::source::{Source, local_origin},
     store::{Root, capture, digest, file_digest, read_json},
 };
 
@@ -86,7 +86,7 @@ const UNSUPPORTED_INPUTS: &[&str] = &[
     "global.json",
 ];
 
-const CATALOG: &str = include_str!("../registry/tools.json");
+const CATALOG: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/registry/tools.json"));
 
 #[derive(Deserialize)]
 struct Catalog {
@@ -122,7 +122,7 @@ pub(crate) struct Config {
     #[serde(default)]
     pub executables: BTreeMap<String, Vec<PathBuf>>,
     #[serde(default)]
-    pub packages: BTreeMap<String, Vec<crate::provision::Package>>,
+    pub packages: BTreeMap<String, Vec<crate::provisioning::provision::Package>>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -418,13 +418,13 @@ pub(crate) struct Receipt {
     pub provider: String,
     pub package_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_review: Option<crate::provision::CargoSourceReview>,
+    pub source_review: Option<crate::provisioning::provision::CargoSourceReview>,
     #[serde(default)]
     pub entrypoints: BTreeMap<PathBuf, String>,
 }
 
 impl Receipt {
-    fn valid_provenance(&self, packages: &[crate::provision::Package]) -> bool {
+    fn valid_provenance(&self, packages: &[crate::provisioning::provision::Package]) -> bool {
         if self.provider == "cargo_source" {
             return self.source_review.as_ref().is_some_and(|review| {
                 [
@@ -433,7 +433,7 @@ impl Receipt {
                     &review.environment_sha256,
                 ]
                 .into_iter()
-                .all(|value| crate::provision::valid_digest(value))
+                .all(|value| crate::provisioning::provision::valid_digest(value))
                     && review.digest().ok().as_ref() == self.package_sha256.as_ref()
                     && packages
                         .iter()
@@ -443,7 +443,7 @@ impl Receipt {
         let Some(hash) = self
             .package_sha256
             .as_deref()
-            .filter(|hash| crate::provision::valid_digest(hash))
+            .filter(|hash| crate::provisioning::provision::valid_digest(hash))
         else {
             return false;
         };
@@ -693,10 +693,16 @@ impl Registry {
         }
         {
             #[cfg(windows)]
-            let packages = include_str!("../registry/windows-x64.json");
+            let packages = include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/registry/windows-x64.json"
+            ));
             #[cfg(target_os = "linux")]
-            let packages = include_str!("../registry/linux-x64.json");
-            let bundled: BTreeMap<String, Vec<crate::provision::Package>> =
+            let packages = include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/registry/linux-x64.json"
+            ));
+            let bundled: BTreeMap<String, Vec<crate::provisioning::provision::Package>> =
                 serde_json::from_str(packages)?;
             for (tool, packages) in bundled {
                 config.packages.entry(tool).or_insert(packages);
@@ -849,7 +855,7 @@ impl Registry {
                     blocked = explicit || error.kind() != std::io::ErrorKind::NotFound;
                     return Err(error).context("No accessible .git metadata");
                 }
-                crate::source::verify_worktree(&git.executable, &path)?;
+                crate::resolution::source::verify_worktree(&git.executable, &path)?;
                 let origin = local_origin(&git.executable, &path)?
                     .context("Configure the canonical CIRNETLAB Git origin")?;
                 let Some(id) = repository_id(&origin) else {
@@ -930,14 +936,15 @@ impl Registry {
             None
         };
         let origin = if let Some(git) = git.as_ref().filter(|_| repository.join(".git").exists()) {
-            crate::source::verify_worktree(&git.executable, repository)?;
+            crate::resolution::source::verify_worktree(&git.executable, repository)?;
             local_origin(&git.executable, repository)?
         } else {
             None
         };
         if revision.is_none()
             && let Some(git) = &git
-            && let Some(head) = crate::source::working_head(&git.executable, repository)?
+            && let Some(head) =
+                crate::resolution::source::working_head(&git.executable, repository)?
         {
             inputs.insert("git-head".into(), head);
         }
@@ -1441,7 +1448,7 @@ impl Registry {
         let python = self.discover("python", &default, None);
         let clang = self.discover("clang", &default, None);
         #[cfg(windows)]
-        let mut kit = crate::windows_kit::Kit::detect(
+        let mut kit = crate::resolution::windows_kit::Kit::detect(
             &default,
             &default,
             Some(&default),
@@ -1514,7 +1521,7 @@ impl Registry {
             .iter()
             .any(|tool| requirements.contains_key(*tool))
         {
-            crate::windows_kit::Kit::detect(
+            crate::resolution::windows_kit::Kit::detect(
                 requirements.get("msvc").unwrap_or(&Requirement::default()),
                 requirements
                     .get("windows-sdk")
@@ -1526,7 +1533,7 @@ impl Registry {
                     .and_then(|req| self.discover("qt", req, None)),
             )
         } else {
-            crate::windows_kit::Kit::default()
+            crate::resolution::windows_kit::Kit::default()
         };
         let mut tools = Vec::new();
         let mut missing = BTreeMap::new();
@@ -1904,7 +1911,7 @@ impl Registry {
             #[cfg(windows)]
             if id == "clang" {
                 paths.extend(
-                    crate::windows_kit::llvm_bins()
+                    crate::resolution::windows_kit::llvm_bins()
                         .into_iter()
                         .map(|bin| (bin.join(&executable), "visual_studio_llvm".into(), None)),
                 );
@@ -2873,14 +2880,14 @@ mod tests {
         fs::write(&lock, "version = 4")?;
         fs::write(source.join("build.rs"), "original source")?;
         let pin = file_digest(&lock)?;
-        let proof = crate::provision::CargoSourceReview {
-            snapshot_sha256: crate::provision::cargo_snapshot(&source, None)?,
+        let proof = crate::provisioning::provision::CargoSourceReview {
+            snapshot_sha256: crate::provisioning::provision::cargo_snapshot(&source, None)?,
             lock_sha256: pin.clone(),
             environment_sha256: "c".repeat(64),
         };
         receipt.package_sha256 = Some(proof.digest()?);
         receipt.source_review = Some(proof);
-        let package = |pin: &str| -> Result<crate::provision::Package> {
+        let package = |pin: &str| -> Result<crate::provisioning::provision::Package> {
             Ok(serde_json::from_value(serde_json::json!({
                 "version":"99.0.0",
                 "source":{"provider":"cargo_source","source":source,
