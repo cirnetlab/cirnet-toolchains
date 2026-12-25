@@ -1,6 +1,7 @@
 #requires -Version 7.4
 param(
     [Parameter(Mandatory)][ValidateSet('Preflight','Verify')][string]$Mode,
+    [Parameter(Mandatory)][ValidateSet('S4U','Local')][string]$Logon,
     [Parameter(Mandatory)][string]$Root,
     [Parameter(Mandatory)][string]$Sid
 )
@@ -17,6 +18,7 @@ try {
     $token = [ordered]@{
         sid = $identity.User.Value
         batch = $groups -contains 'S-1-5-3'
+        interactive = $groups -contains 'S-1-5-4'
         administrator = ($groups -contains 'S-1-5-32-544') -or
             $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
         native_profile = $env:USERPROFILE
@@ -25,9 +27,11 @@ try {
         process_architecture = [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture.ToString()
     }
     $token | ConvertTo-Json | Set-Content (Join-Path $logs "$Mode-token.json")
-    if ($token.sid -cne $Sid -or !$token.batch -or $token.administrator -or
+    $logonMatches = if ($Logon -eq 'S4U') { $token.batch -and !$token.interactive }
+        else { $token.interactive -and !$token.batch }
+    if ($token.sid -cne $Sid -or !$logonMatches -or $token.administrator -or
         $token.working_directory -ine $expectedDirectory -or $token.process_architecture -ne 'X64') {
-        throw 'Scheduled PowerShell did not start as the expected non-administrator Windows batch user.'
+        throw "PowerShell did not start as the expected non-administrator Windows user ($Logon)."
     }
 
     $profileRoot = Join-Path $Root 'profile'
@@ -73,7 +77,7 @@ try {
         if ($LASTEXITCODE -ne 0) { throw 'Git cannot start under the scheduled token.' }
         & cmake --version
         if ($LASTEXITCODE -ne 0) { throw 'CMake cannot start under the scheduled token.' }
-        'Scheduled batch PowerShell, identity, PATH and local storage verified.'
+        "PowerShell, $Logon identity, PATH and local storage verified."
         exit 73
     }
 

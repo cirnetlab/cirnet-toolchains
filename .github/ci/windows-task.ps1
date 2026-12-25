@@ -29,6 +29,8 @@ function Grant-Access([string]$Path, $Sid, [Security.AccessControl.FileSystemRig
 function Copy-Tree([string]$From, [string]$To, [string[]]$Options = @()) {
     & "$env:SystemRoot/System32/robocopy.exe" $From $To /E /XJ /SL /COPY:DAT /DCOPY:DAT /R:1 /W:1 /NFL /NDL /NJH /NJS /NP @Options
     if ($LASTEXITCODE -ge 8) { throw "Robocopy exit $LASTEXITCODE copying $From to $To." }
+    # Actions propagates the last native exit code. Robocopy uses 1–7 for successful copies with differences.
+    $global:LASTEXITCODE = 0
 }
 
 function Copy-Logs {
@@ -98,14 +100,48 @@ function Register-S4UTask([string]$Name, $Account, [string]$Executable, [string]
     }
 }
 
-function Invoke-LimitedTask($Account, [string]$TaskMode, [int]$Timeout, [uint32]$ExpectedExit) {
+function Test-ChildToken($Account, [string]$TaskMode) {
+    $tokenPath = Join-Path $lane "logs/$TaskMode-token.json"
+    if (!(Test-Path -LiteralPath $tokenPath -PathType Leaf)) { return $false }
+    $token = Get-Content -LiteralPath $tokenPath -Raw | ConvertFrom-Json -AsHashtable
+    $logonMatches = switch ($Account.Logon) {
+        'S4U' { $token.batch -and !$token.interactive }
+        'Local' { $token.interactive -and !$token.batch }
+        default { $false }
+    }
+    return $logonMatches -and $token.sid -ceq $Account.Sid -and $token.administrator -eq $false -and
+        $token.working_directory -ieq (Join-Path $lane 'work') -and $token.process_architecture -ceq 'X64'
+}
+
+function Write-LaunchEvents([string]$Name, [datetime]$Since, [string]$Log) {
+    # LastTaskResult can remain SCHED_S_TASK_HAS_NOT_RUN even on a launch failure.
+    try {
+        $filter = @{LogName='Microsoft-Windows-TaskScheduler/Operational'; StartTime=$Since}
+        $events = Get-WinEvent -FilterHashtable $filter -ErrorAction Stop
+        foreach ($event in $events) {
+            $xml = [xml]$event.ToXml()
+            $data = @{}
+            foreach ($field in $xml.SelectNodes('//*[local-name()="Data"]')) {
+                $data[$field.GetAttribute('Name')] = $field.InnerText
+            }
+            if ($data['TaskName'] -eq "\$Name") {
+                "TaskScheduler event=$($event.Id) result=$($data['ResultCode']) error=$($data['ErrorValue'])" |
+                    Tee-Object -FilePath $Log -Append | Out-Host
+            }
+        }
+    } catch {
+        "Scheduler events unavailable: $($_.Exception.Message)" | Add-Content -LiteralPath $Log
+    }
+}
+
+function Invoke-ScheduledTaskRun($Account, [string]$TaskMode, [int]$Timeout, [uint32]$ExpectedExit,
+    [string]$Executable, [string]$TaskArgs) {
     $name = "$($Account.Name)-$TaskMode"
     $phase = 'register'
-    $pwsh = (Get-Process -Id $PID).Path
-    $runner = Join-Path $lane 'windows-task-child.ps1'
-    $taskArgs = '-NoProfile -NonInteractive -File "{0}" -Mode {1} -Root "{2}" -Sid {3}' -f $runner,$TaskMode,$lane,$Account.Sid
+    $since = Get-Date
+    $log = Join-Path $logs "$TaskMode-scheduler.log"
     try {
-        Register-S4UTask $name $Account $pwsh $taskArgs (Join-Path $lane 'work') $Timeout
+        Register-S4UTask $name $Account $Executable "$TaskArgs -Logon S4U" (Join-Path $lane 'work') $Timeout
         $task = Get-ScheduledTask -TaskPath '\' -TaskName $name
         $phase = 'verify registration'
         if ($task.Principal.LogonType -ne 'S4U' -or $task.Principal.RunLevel -ne 'Limited') {
@@ -116,32 +152,37 @@ function Invoke-LimitedTask($Account, [string]$TaskMode, [int]$Timeout, [uint32]
         Start-ScheduledTask -TaskPath '\' -TaskName $name
         $phase = 'wait'
         $deadline = [DateTime]::UtcNow.AddSeconds($Timeout + 5)
+        $started = $false
         do {
             Start-Sleep -Milliseconds 400
             $info = Get-ScheduledTaskInfo -TaskPath '\' -TaskName $name
             $state = (Get-ScheduledTask -TaskPath '\' -TaskName $name).State
+            if ($state -eq 'Running' -or $info.LastRunTime -ne $baseline -or $info.LastTaskResult -ne 0x41303) {
+                $started = $true
+            }
             if ($state -notin 'Running','Queued' -and $info.LastRunTime -ne $baseline -and
                 $info.LastTaskResult -ne 0x00041301) { break }
         } while ([DateTime]::UtcNow -lt $deadline)
         $phase = 'check exit'
         $exit = [uint32]([long]$info.LastTaskResult -band 0xffffffffL)
-        $tokenPath = Join-Path $lane "logs/$TaskMode-token.json"
-        $token = if (Test-Path -LiteralPath $tokenPath -PathType Leaf) {
-            Get-Content -LiteralPath $tokenPath -Raw | ConvertFrom-Json -AsHashtable
-        }
-        $ready = $null -ne $token -and $token.sid -ceq $Account.Sid -and $token.batch -and !$token.administrator -and
-            $token.working_directory -ieq (Join-Path $lane 'work') -and $token.process_architecture -ceq 'X64'
+        $ready = Test-ChildToken $Account $TaskMode
         $summary = "S4U/Limited $TaskMode state=$state, LastRunTime=$($info.LastRunTime), result=0x$($exit.ToString('X8')), childReady=$ready, expected=$ExpectedExit."
-        $summary | Set-Content (Join-Path $logs "$TaskMode-scheduler.log")
-        Write-Output $summary
+        $summary | Set-Content $log
+        Write-Host $summary
         if ($info.LastRunTime -eq $baseline -or $state -in 'Running','Queued' -or !$ready -or $exit -ne $ExpectedExit) {
+            Write-LaunchEvents $name $since $log
+            if ($TaskMode -eq 'Preflight' -and !$started -and $state -eq 'Ready' -and $exit -eq 0x41303) {
+                return $false
+            }
             $reason = switch ($exit.ToString('X8')) {
+                '00041303' { 'Task Scheduler never started the action (SCHED_S_TASK_HAS_NOT_RUN).' }
                 '80070569' { 'The temporary account was denied the batch logon type (ERROR_LOGON_TYPE_NOT_GRANTED).' }
                 '8007052E' { 'Windows rejected S4U logon for the temporary local account (ERROR_LOGON_FAILURE).' }
                 default { 'Inspect the scheduler result and the child token/transcript logs.' }
             }
             throw "$summary $reason"
         }
+        return $true
     } catch {
         $details = $_.Exception.GetBaseException()
         $gate = if ($TaskMode -eq 'Preflight') { 'BLOCKED' } else { 'FAIL' }
@@ -153,11 +194,57 @@ function Invoke-LimitedTask($Account, [string]$TaskMode, [int]$Timeout, [uint32]
     }
 }
 
+function Invoke-LimitedTask($Account, [string]$TaskMode, [int]$Timeout, [uint32]$ExpectedExit) {
+    $pwsh = (Get-Process -Id $PID).Path
+    $runner = Join-Path $lane 'windows-task-child.ps1'
+    $taskArgs = '-NoProfile -NonInteractive -File "{0}" -Mode {1} -Root "{2}" -Sid {3}' -f $runner,$TaskMode,$lane,$Account.Sid
+    if ($Account.Logon -eq 'S4U') {
+        if (Invoke-ScheduledTaskRun $Account $TaskMode $Timeout $ExpectedExit $pwsh $taskArgs) { return }
+        # The never-run task has been unregistered. Never retry an initialized child or verification.
+        if ($TaskMode -ne 'Preflight' -or (Get-ChildItem -LiteralPath (Join-Path $lane 'logs') -Force)) {
+            throw 'BLOCKED: unexpected child evidence after SCHED_S_TASK_HAS_NOT_RUN.'
+        }
+        Write-Warning 'S4U preflight never ran (0x00041303). Probing local logon with the same standard account.'
+        $Account.Logon = 'Local'
+    }
+    if ($Account.Logon -cne 'Local') { throw 'Invalid Windows CI logon mechanism.' }
+    $log = Join-Path $logs "$TaskMode-local.log"
+    $password = New-TemporaryPassword
+    $child = $null
+    try {
+        Set-LocalUser -SID ([Security.Principal.SecurityIdentifier]::new($Account.Sid)) -Password $password
+        $credential = [pscredential]::new("$env:COMPUTERNAME\$($Account.Name)", $password)
+        $child = Start-Process -FilePath $pwsh -ArgumentList "$taskArgs -Logon Local" -Credential $credential `
+            -LoadUserProfile -UseNewEnvironment -WorkingDirectory (Join-Path $lane 'work') -WindowStyle Hidden -PassThru
+        if (!$child.WaitForExit($Timeout * 1000)) {
+            $child.Kill($true)
+            throw "Local $TaskMode timed out after $Timeout seconds."
+        }
+        $ready = Test-ChildToken $Account $TaskMode
+        $summary = "Local $TaskMode exit=$($child.ExitCode), childReady=$ready, expected=$ExpectedExit."
+        $summary | Set-Content $log
+        Write-Host $summary
+        if (!$ready -or $child.ExitCode -ne $ExpectedExit) { throw $summary }
+    } catch {
+        $details = $_.Exception.GetBaseException()
+        $gate = if ($TaskMode -eq 'Preflight') { 'BLOCKED' } else { 'FAIL' }
+        $code = if ($details -is [ComponentModel.Win32Exception]) { "Win32 $($details.NativeErrorCode)" }
+            else { "HRESULT 0x$($details.HResult.ToString('X8'))" }
+        $message = "$gate - Windows local logon $TaskMode ($code). $($details.Message)"
+        $message | Add-Content $log
+        throw $message
+    } finally {
+        $password.Dispose()
+        if ($child) { $child.Dispose() }
+        Copy-Logs
+    }
+}
+
 if ($Mode -eq 'Preflight') {
     if ((Get-Service -Name Schedule).Status -ne 'Running') { throw 'BLOCKED: Windows Task Scheduler service is unavailable.' }
     if ((Test-Path -LiteralPath $record) -or (Test-Path -LiteralPath $lane)) { throw 'BLOCKED: Windows CI task state already exists.' }
     $name = 'CnlCi' + [guid]::NewGuid().ToString('N').Substring(0,14)
-    $account = @{Name=$name; Sid=''; PreflightPassed=$false}
+    $account = @{Name=$name; Sid=''; Logon='S4U'; PreflightPassed=$false}
     $account | ConvertTo-Json | Set-Content -LiteralPath $record
     $password = New-TemporaryPassword
     try {
@@ -255,7 +342,7 @@ if ($Mode -eq 'Cleanup') {
 }
 
 if (!$user -or !$account.Sid -or !$account.PreflightPassed) {
-    throw 'Windows CI requires successful S4U preflight.'
+    throw 'Windows CI requires successful standard-user preflight.'
 }
 $settingsPath = Join-Path $lane 'inputs.json'
 $settings = Get-Content -LiteralPath $settingsPath -Raw | ConvertFrom-Json -AsHashtable

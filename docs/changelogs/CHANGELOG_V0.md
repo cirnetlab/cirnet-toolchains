@@ -4,6 +4,8 @@
 
 ## Unreleased
 
+- Handle a Windows S4U preflight that never starts (0x00041303) by testing local logon with the same temporary standard account. Preserve token and exit checks, capture Scheduler events and normalize successful Robocopy codes for Actions.
+
 - Supply the ephemeral account's password in memory for cross-user Windows S4U task registration.
 
 - Pass the temporary local account object when adding it to the Windows Users group during CI preflight.
